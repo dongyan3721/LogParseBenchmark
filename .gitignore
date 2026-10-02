@@ -10,3 +10,12 @@ data/
 .env
 
 output/
+
+# 提示词保存目录
+prompt/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/

@@ -2,6 +2,7 @@
 基准数据集构建引擎 (Benchmark Dataset Builder)
 串联知识库检索、参数合成与金标对齐全链路，
 支持根据用户意图构建符合工业界与学术界（LogHub）标准的数据集文件（CSV 与原始 Log 文件）。
+支持 --show-prompt 导出全量 Prompt 留档。
 """
 
 import os
@@ -35,10 +36,13 @@ class BenchmarkBuilder:
         repo: str = "zookeeper",
         count: int = 100,
         use_llm: bool = False,
-        enable_workload_balance: bool = True
+        enable_workload_balance: bool = True,
+        show_prompt: bool = False,
+        prompt_dir: Optional[str] = None
     ) -> List[SyntheticLogRecord]:
         """
         根据自然语言意图检索条目并全自动合成对齐金标数据集。
+        若开启 show_prompt，会将合成环节的所有 prompt 写入指定目录。
         """
         print(f"[*] 正在为查询意图检索日志原型: '{query}' (目标数量: {count}, 仓库: {repo})...")
         
@@ -54,11 +58,20 @@ class BenchmarkBuilder:
         # 2. 逐条生成具体参数并装配为完整金标记录
         records: List[SyntheticLogRecord] = []
         for i, entry in enumerate(entries, 1):
-            params = self.synthesizer.synthesize_parameters(entry, use_llm=use_llm)
+            params = self.synthesizer.synthesize_parameters(
+                entry,
+                use_llm=use_llm,
+                record_prompt=show_prompt
+            )
             record = self.aligner.assemble_record(line_id=i, entry=entry, params=params)
             records.append(record)
 
-        # 3. 进行数据完整性自洽校验
+        # 3. 若开启 show_prompt，保存 prompt 留档
+        if show_prompt and prompt_dir:
+            saved_prompts = self.synthesizer.save_recorded_prompts(prompt_dir)
+            print(f"[+] 提示词留档完成: 共保存 {len(saved_prompts)-1} 份 Prompt 至 {prompt_dir} (含 index.md)")
+
+        # 4. 进行数据完整性自洽校验
         self._validate_records(records)
         return records
 
@@ -77,7 +90,6 @@ class BenchmarkBuilder:
         json_path = os.path.join(output_dir, f"{dataset_name}_detail.json")
 
         # 1. 导出 LogHub 标准 CSV 格式
-        # 字段规范：LineId, Date, Time, Level, Component, Content, EventId, EventTemplate, ParameterList
         fieldnames = ["LineId", "Date", "Time", "Level", "Component", "Content", "EventId", "EventTemplate", "ParameterList"]
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -90,7 +102,7 @@ class BenchmarkBuilder:
             for r in records:
                 f.write(r.raw_log + "\n")
 
-        # 3. 导出包含 Span 级细粒度标注的 JSON 文件（用于后续 NER/实体抽取评估）
+        # 3. 导出包含 Span 级细粒度标注的 JSON 文件
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump([r.to_dict() for r in records], f, ensure_ascii=False, indent=2)
 

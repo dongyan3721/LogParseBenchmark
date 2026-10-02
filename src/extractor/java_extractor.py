@@ -1,7 +1,11 @@
 """
-Java 源码 AST 日志提取器
+Java 源码 AST 日志提取器 (增强版)
 基于 javalang 语法解析器，静态遍历扫描 Java 代码仓库，提取 SLF4J / Log4j 日志调用、
-自动还原静态 Oracle 模板（带 <*> 通配符）、抽取参数表达式及上下文信息。
+自动还原静态 Oracle 模板（带 <*> 通配符）、抽取参数表达式。
+增强功能：
+1. 提取内联该打印语句的完整函数本身（≤ 5000 Token 时全量获取）；
+2. 当函数体超过 5000 Token 时，截取打印语句上下各约 2500 Token 并保留函数签名作为关键上下文；
+3. 支持提取方法级 JavaDoc 注释以增强 LLM 语义理解。
 """
 
 import os
@@ -18,10 +22,12 @@ class JavaLogExtractor:
 
     LOG_LEVELS = {"info", "debug", "warn", "error", "trace"}
     LOGGER_QUALIFIERS = {"log", "logger", "LOG", "LOGGER", "s_logger"}
+    MAX_CONTEXT_TOKENS = 5000
 
-    def __init__(self, repo_name: str, repo_path: str):
+    def __init__(self, repo_name: str, repo_path: str, max_context_tokens: int = 5000):
         self.repo_name = repo_name
         self.repo_path = repo_path
+        self.max_context_tokens = max_context_tokens
 
     def extract_repo(self) -> List[LogEntry]:
         """
@@ -36,16 +42,13 @@ class JavaLogExtractor:
 
         for file_path in java_files:
             rel_path = os.path.relpath(file_path, self.repo_path)
-            # 过滤测试代码或生成代码以保证核心基准的代表性（可选）
-            # 这里保留全部以保证召回率
             try:
                 with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                     content = f.read()
                 entries = self.extract_from_code(content, rel_path)
                 all_entries.extend(entries)
                 parsed_count += 1
-            except Exception as e:
-                # 个别文件语法可能包含非常规方言或语法错误，记录并安全跳过
+            except Exception:
                 skipped_count += 1
 
         print(f"[{self.repo_name}] 解析完成: 成功处理 {parsed_count} 个文件，跳过 {skipped_count} 个文件，共提取到 {len(all_entries)} 条日志。")
@@ -53,26 +56,22 @@ class JavaLogExtractor:
 
     def extract_from_code(self, code: str, rel_path: str) -> List[LogEntry]:
         """
-        解析单个 Java 源文件文本，提取所有日志语句。
+        解析单个 Java 源文件文本，提取所有日志语句及函数级扩展上下文。
         """
         entries: List[LogEntry] = []
         try:
             tree = javalang.parse.parse(code)
         except Exception:
-            # 若 javalang 解析语法树失败，降级为轻量词法/正则提取
             return self._fallback_regex_extract(code, rel_path)
 
         code_lines = code.splitlines()
 
-        # 遍历所有方法调用节点
         entry_idx = 0
         for path, node in tree.filter(javalang.tree.MethodInvocation):
             if not node.member or node.member.lower() not in self.LOG_LEVELS:
                 continue
 
-            # 校验调用对象（如 LOG.info 或直接在继承 Logger 的类中调用 info）
             qualifier = node.qualifier or ""
-            # 如果存在前缀且不在常见 logger 命名中，进一步过滤掉非日志函数（如 list.add, string.replace）
             if qualifier and qualifier not in self.LOGGER_QUALIFIERS and not qualifier.endswith("LOG") and not qualifier.endswith("Logger"):
                 continue
 
@@ -87,12 +86,16 @@ class JavaLogExtractor:
             entry_idx += 1
             line_no = node.position.line if node.position else 0
 
-            # 提取所属类名与方法名
+            # 提取所属类名与方法节点
             class_name = self._get_enclosing_class(path)
-            method_name = self._get_enclosing_method(path)
+            method_node = self._get_enclosing_method_node(path)
+            method_name = method_node.name if method_node else "unknown"
 
-            # 提取上下文代码段（前后 5 行）
-            context_snippet = self._get_code_context(code_lines, line_no)
+            # 提取扩充后的上下文：包含函数本身（5000 Token 上限）
+            context_snippet = self._get_expanded_context(code_lines, line_no, method_node)
+
+            # 提取注释（优先方法级 JavaDoc，退而求其次打印行前注释）
+            docstring = self._extract_comments(code_lines, line_no, method_node)
 
             log_id = f"{self.repo_name}_{class_name}_L{line_no}_{entry_idx}"
 
@@ -110,39 +113,166 @@ class JavaLogExtractor:
                 param_count=len(params),
                 parameters=params,
                 code_context=context_snippet,
-                docstring=self._extract_docstring(code_lines, line_no),
+                docstring=docstring,
                 domain_tags=self._infer_domain_tags(rel_path, class_name, template)
             )
             entries.append(entry)
 
         return entries
 
+    def _get_expanded_context(
+        self,
+        lines: List[str],
+        log_line_no: int,
+        method_node: Optional[Any]
+    ) -> str:
+        """
+        获取扩充后的代码上下文：
+        - 若函数总 Token <= 5000，获取整个函数体；
+        - 若函数总 Token > 5000，获取打印语句上下各约 2500 Token 范围，并保留函数签名头。
+        """
+        if not lines or log_line_no <= 0:
+            return ""
+
+        if not method_node or not method_node.position:
+            # 不在常规方法内（如静态初始化块），截取打印语句上下行
+            start = max(0, log_line_no - 20)
+            end = min(len(lines), log_line_no + 20)
+            return "\n".join(lines[start:end])
+
+        m_start = method_node.position.line
+        m_start, m_end = self._extract_method_bounds(lines, m_start)
+
+        method_lines = lines[m_start - 1 : m_end]
+        method_code = "\n".join(method_lines)
+
+        # 估算 Token 数量 (代码中约 4 字符对应 1 Token)
+        approx_tokens = len(method_code) // 4
+        if approx_tokens <= self.max_context_tokens:
+            # 函数行数适中，直接返回完整函数代码
+            return method_code
+
+        # 函数超长（> 5000 Token），以打印语句为中心截取上下各 2500 Token
+        chars_budget = self.max_context_tokens * 4
+        half_chars = chars_budget // 2
+
+        log_idx = log_line_no - 1
+        start_idx = log_idx
+        accum_chars = 0
+        while start_idx > m_start - 1 and accum_chars < half_chars:
+            start_idx -= 1
+            accum_chars += len(lines[start_idx]) + 1
+
+        end_idx = log_idx
+        accum_chars = 0
+        while end_idx < m_end and accum_chars < half_chars:
+            accum_chars += len(lines[end_idx]) + 1
+            end_idx += 1
+
+        # 提取函数签名作为头部背景
+        sig_end = min(m_start + 3, m_end)
+        signature = "\n".join(lines[m_start - 1 : sig_end])
+        body_slice = "\n".join(lines[start_idx : end_idx])
+
+        return f"// [Enclosing Method Signature]\n{signature}\n// ... [Context Window Around Log Line {log_line_no}] ...\n{body_slice}"
+
+    def _extract_method_bounds(self, lines: List[str], start_line: int) -> Tuple[int, int]:
+        """
+        利用大括号配对算法定位 Java 方法体的准确起止行号 (1-indexed)。
+        """
+        idx = max(0, start_line - 1)
+        depth = 0
+        found_brace = False
+        in_block_comment = False
+
+        for i in range(idx, len(lines)):
+            line = lines[i]
+            j = 0
+            in_string = False
+            in_char = False
+            while j < len(line):
+                ch = line[j]
+                if not in_string and not in_char:
+                    if not in_block_comment and j + 1 < len(line) and line[j:j+2] == '//':
+                        break
+                    if not in_block_comment and j + 1 < len(line) and line[j:j+2] == '/*':
+                        in_block_comment = True
+                        j += 2
+                        continue
+                    if in_block_comment:
+                        if j + 1 < len(line) and line[j:j+2] == '*/':
+                            in_block_comment = False
+                            j += 2
+                        else:
+                            j += 1
+                        continue
+
+                if in_block_comment:
+                    j += 1
+                    continue
+
+                if ch == '"' and not in_char and (j == 0 or line[j-1] != '\\'):
+                    in_string = not in_string
+                elif ch == "'" and not in_string and (j == 0 or line[j-1] != '\\'):
+                    in_char = not in_char
+                elif not in_string and not in_char:
+                    if ch == '{':
+                        depth += 1
+                        found_brace = True
+                    elif ch == '}':
+                        depth -= 1
+                        if found_brace and depth == 0:
+                            return start_line, i + 1
+                j += 1
+
+        # 若未找到配对大括号，安全兜底截取
+        return start_line, min(len(lines), start_line + 40)
+
+    def _get_enclosing_class(self, path: List[Any]) -> str:
+        for p in reversed(path):
+            if isinstance(p, (javalang.tree.ClassDeclaration, javalang.tree.InterfaceDeclaration)):
+                return p.name
+        return "UnknownClass"
+
+    def _get_enclosing_method_node(self, path: List[Any]) -> Optional[Any]:
+        for p in reversed(path):
+            if isinstance(p, (javalang.tree.MethodDeclaration, javalang.tree.ConstructorDeclaration)):
+                return p
+        return None
+
+    def _extract_comments(self, lines: List[str], line_no: int, method_node: Optional[Any]) -> str:
+        """优先提取方法前部的 JavaDoc 注释，若无则提取打印行上方的单行注释"""
+        comments = []
+        target_line = method_node.position.line if (method_node and method_node.position) else line_no
+
+        idx = target_line - 2
+        while idx >= 0 and len(comments) < 15:
+            line = lines[idx].strip()
+            if line.startswith("//") or line.startswith("*") or line.startswith("/*") or line.startswith("*/"):
+                comments.insert(0, line)
+                idx -= 1
+            else:
+                break
+        return " ".join(comments)
+
     def _parse_arguments(self, arguments: Optional[List[Any]]) -> Optional[Tuple[str, str, List[str]]]:
-        """
-        解析日志调用的实参列表，区分 SLF4J 占位符、字符串拼接以及多参数情形。
-        返回：(Oracle模板, 原始Pattern, 参数表达式列表)
-        """
+        """解析日志调用的实参列表"""
         if not arguments:
             return None
 
         first = arguments[0]
         extra_args = arguments[1:]
 
-        # 处理首参数为 SLF4J Marker 的情况：如 LOG.info(Marker, "format {}", arg)
         if isinstance(first, javalang.tree.MemberReference) and extra_args and isinstance(extra_args[0], javalang.tree.Literal):
             first = extra_args[0]
             extra_args = extra_args[1:]
 
-        # 模式 1: 首参数为字符串字面量（SLF4J 经典占位符 {} 模式）
         if isinstance(first, javalang.tree.Literal) and isinstance(first.value, str) and first.value.startswith('"'):
             raw = first.value[1:-1]
-            # 统计 {} 占位符数量
             placeholder_count = raw.count("{}")
             template = raw.replace("{}", "<*>")
 
-            # 提取对应的实参表达式
             param_exprs = [self._stringify_node(a) for a in extra_args[:placeholder_count]]
-            # 若 extra_args 数量多于占位符，且最后一个是异常 Throwable，可记录
             if len(extra_args) > placeholder_count:
                 last_arg = self._stringify_node(extra_args[-1])
                 if "e" in last_arg.lower() or "exception" in last_arg.lower():
@@ -150,7 +280,6 @@ class JavaLogExtractor:
 
             return template, raw, param_exprs
 
-        # 模式 2: 字符串通过 '+' 符号进行拼接（如 "Peer " + id + " connected"）
         if isinstance(first, javalang.tree.BinaryOperation) and first.operator == "+":
             template_parts = []
             param_exprs = []
@@ -161,7 +290,6 @@ class JavaLogExtractor:
         return None
 
     def _flatten_concat(self, expr: Any, template_parts: List[str], param_exprs: List[str]):
-        """递归平铺 Java 字符串加法表达式树"""
         if isinstance(expr, javalang.tree.BinaryOperation) and expr.operator == "+":
             self._flatten_concat(expr.operandl, template_parts, param_exprs)
             self._flatten_concat(expr.operandr, template_parts, param_exprs)
@@ -172,7 +300,6 @@ class JavaLogExtractor:
             param_exprs.append(self._stringify_node(expr))
 
     def _stringify_node(self, node: Any) -> str:
-        """将 AST 节点转换为可读的代码表达字符串"""
         if node is None:
             return ""
         if isinstance(node, javalang.tree.Literal):
@@ -187,46 +314,9 @@ class JavaLogExtractor:
             return f"{self._stringify_node(node.operandl)} {node.operator} {self._stringify_node(node.operandr)}"
         return type(node).__name__
 
-    def _get_enclosing_class(self, path: List[Any]) -> str:
-        for p in reversed(path):
-            if isinstance(p, (javalang.tree.ClassDeclaration, javalang.tree.InterfaceDeclaration)):
-                return p.name
-        return "UnknownClass"
-
-    def _get_enclosing_method(self, path: List[Any]) -> str:
-        for p in reversed(path):
-            if isinstance(p, (javalang.tree.MethodDeclaration, javalang.tree.ConstructorDeclaration)):
-                return p.name
-        return "unknown"
-
-    def _get_code_context(self, lines: List[str], line_no: int, window: int = 4) -> str:
-        """截取日志调用处前后数行的代码片段作为上下文"""
-        if line_no <= 0 or not lines:
-            return ""
-        start = max(0, line_no - window - 1)
-        end = min(len(lines), line_no + window)
-        return "\n".join(lines[start:end])
-
-    def _extract_docstring(self, lines: List[str], line_no: int) -> str:
-        """尝试查找打印语句上方最近的注释"""
-        if line_no <= 1 or not lines:
-            return ""
-        comments = []
-        idx = line_no - 2  # 前一行 (0-indexed)
-        while idx >= 0:
-            line = lines[idx].strip()
-            if line.startswith("//") or line.startswith("*") or line.startswith("/*"):
-                comments.insert(0, line)
-                idx -= 1
-            else:
-                break
-        return " ".join(comments)
-
     def _infer_domain_tags(self, file_path: str, class_name: str, template: str) -> List[str]:
-        """根据路径、类名及模板提取领域标签（用于 RAG 粗筛）"""
         tags = set()
         text = f"{file_path} {class_name} {template}".lower()
-
         keywords = {
             "network": ["connect", "disconnect", "socket", "port", "ip", "session", "channel"],
             "storage": ["snapshot", "txn", "transaction", "log", "wal", "flush", "commit", "disk"],
@@ -234,21 +324,17 @@ class JavaLogExtractor:
             "security": ["acl", "auth", "sasl", "kerberos", "permission", "ssl", "tls"],
             "lifecycle": ["startup", "shutdown", "init", "close", "start", "stop"]
         }
-
         for category, kw_list in keywords.items():
             if any(kw in text for kw in kw_list):
                 tags.add(category)
-
         return list(tags)
 
     def _fallback_regex_extract(self, code: str, rel_path: str) -> List[LogEntry]:
-        """备用正则提取器：当某些复杂或高版本 Java 文件使 AST 失败时兜底"""
         entries = []
         pattern = re.compile(r'(LOG|logger|log)\.(info|debug|warn|error|trace)\s*\((.*?)\);', re.DOTALL)
         for i, match in enumerate(pattern.finditer(code)):
             level = match.group(2).upper()
             raw_args = match.group(3).strip()
-            # 简单抽取出第一个字符串
             str_match = re.search(r'"(.*?)"', raw_args)
             if str_match:
                 raw_str = str_match.group(1)
@@ -267,14 +353,13 @@ class JavaLogExtractor:
                     raw_pattern=raw_str,
                     param_count=tmpl.count("<*>"),
                     parameters=[],
-                    code_context=raw_args[:100],
+                    code_context=raw_args[:200],
                     docstring="",
                     domain_tags=self._infer_domain_tags(rel_path, "", tmpl)
                 ))
         return entries
 
     def _find_java_files(self) -> List[str]:
-        """查找指定仓库下所有 .java 文件"""
         java_files = []
         for root, _, files in os.walk(self.repo_path):
             for file in files:
