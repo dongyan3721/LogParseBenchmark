@@ -1,0 +1,11 @@
+repos/
+.nosync
+.DS_Store
+
+reference/
+
+data/
+
+.idea
+.env
+
