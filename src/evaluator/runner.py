@@ -11,14 +11,23 @@ from src.evaluator.drain_parser import DrainParser
 from src.evaluator.metrics import LogParsingMetrics
 
 
+from src.config import get_config
+
+
 class EvaluationRunner:
     """
     负责执行解析器 Baseline 评测并生成报告
     """
 
-    def __init__(self, depth: int = 4, similarity_threshold: float = 0.5):
-        self.depth = depth
-        self.st = similarity_threshold
+    def __init__(
+        self,
+        depth: Optional[int] = None,
+        similarity_threshold: Optional[float] = None,
+        config_path: Optional[str] = None
+    ):
+        self.cfg = get_config(config_path)
+        self.depth = depth if depth is not None else self.cfg.get("evaluator.drain.depth", 4)
+        self.st = similarity_threshold if similarity_threshold is not None else self.cfg.get("evaluator.drain.similarity_threshold", 0.5)
 
     def evaluate_csv(self, csv_path: str) -> Dict[str, Any]:
         """

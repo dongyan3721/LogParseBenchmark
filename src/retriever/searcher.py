@@ -7,6 +7,7 @@
 import random
 from typing import List, Dict, Any, Optional
 from src.storage.db import KnowledgeBaseDB
+from src.config import get_config
 from src.models import LogEntry
 
 
@@ -15,8 +16,15 @@ class LogRetriever:
     日志知识库检索与抽样分发器
     """
 
-    def __init__(self, db: Optional[KnowledgeBaseDB] = None, db_path: str = "data/knowledge_base.db"):
-        self.db = db or KnowledgeBaseDB(db_path=db_path)
+    def __init__(
+        self,
+        db: Optional[KnowledgeBaseDB] = None,
+        db_path: Optional[str] = None,
+        config_path: Optional[str] = None
+    ):
+        self.cfg = get_config(config_path)
+        actual_db_path = db_path or self.cfg.get("storage.db_path", "data/knowledge_base.db")
+        self.db = db or KnowledgeBaseDB(db_path=actual_db_path)
 
     def search_by_query(
         self,
@@ -82,8 +90,10 @@ class LogRetriever:
         warn_pool = [e for e in entries if e.log_level == "WARN"]
         error_pool = [e for e in entries if e.log_level == "ERROR"]
 
-        n_info = int(target_count * 0.70)
-        n_warn = int(target_count * 0.15)
+        info_ratio = self.cfg.get("benchmark.workload_balance.info_ratio", 0.70)
+        warn_ratio = self.cfg.get("benchmark.workload_balance.warn_ratio", 0.15)
+        n_info = int(target_count * info_ratio)
+        n_warn = int(target_count * warn_ratio)
         n_error = target_count - n_info - n_warn
 
         selected = []

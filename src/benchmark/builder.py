@@ -18,6 +18,7 @@ from src.retriever.searcher import LogRetriever
 from src.generator.llm_synthesizer import LLMParamSynthesizer
 from src.generator.aligner import LogAligner, SyntheticLogRecord
 from src.storage.db import KnowledgeBaseDB
+from src.config import get_config
 
 
 class BenchmarkBuilder:
@@ -27,25 +28,28 @@ class BenchmarkBuilder:
 
     def __init__(
         self,
-        db_path: str = "data/knowledge_base.db",
-        env_path: str = ".env"
+        db_path: Optional[str] = None,
+        env_path: str = ".env",
+        config_path: Optional[str] = None
     ):
-        self.db = KnowledgeBaseDB(db_path=db_path)
+        self.cfg = get_config(config_path)
+        actual_db_path = db_path or self.cfg.get("storage.db_path", "data/knowledge_base.db")
+        self.db = KnowledgeBaseDB(db_path=actual_db_path)
         self.retriever = LogRetriever(db=self.db)
-        self.synthesizer = LLMParamSynthesizer(db=self.db, env_path=env_path)
+        self.synthesizer = LLMParamSynthesizer(db=self.db, env_path=env_path, config_path=config_path)
         self.aligner = LogAligner()
 
     def build(
         self,
         query: str,
-        repo: str = "zookeeper",
+        repo: Optional[str] = None,
         count: int = 100,
         use_llm: bool = False,
         enable_workload_balance: bool = True,
         show_prompt: bool = False,
         prompt_dir: Optional[str] = None,
         mode: str = "single",
-        max_tokens_limit: int = 64000
+        max_tokens_limit: Optional[int] = None
     ) -> List[SyntheticLogRecord]:
         """
         根据自然语言意图检索条目并全自动合成对齐金标数据集。
@@ -68,12 +72,13 @@ class BenchmarkBuilder:
         records: List[SyntheticLogRecord] = []
 
         if mode == "batch":
-            print(f"[*] 大模型调用模式: 批量合并模式 (Batch Mode, Token 上限: {max_tokens_limit:,})")
+            token_limit = max_tokens_limit if max_tokens_limit is not None else self.cfg.get("llm.batch_prompt_token_limit", 64000)
+            print(f"[*] 大模型调用模式: 批量合并模式 (Batch Mode, Token 上限: {token_limit:,})")
             hooks_map = self.synthesizer.get_or_create_hooks_batch(
                 entries=entries,
                 use_llm=use_llm,
                 record_prompt=show_prompt,
-                max_tokens_limit=max_tokens_limit
+                max_tokens_limit=token_limit
             )
             for i, entry in enumerate(entries, 1):
                 hooks = hooks_map.get(entry.log_id, [])
@@ -108,13 +113,13 @@ class BenchmarkBuilder:
         self,
         n_templates: int,
         n_generated: int,
-        repo: str = "zookeeper",
+        repo: Optional[str] = None,
         use_llm: bool = True,
         show_prompt: bool = False,
         prompt_dir: Optional[str] = None,
-        sigma_ratio: float = 0.3,
+        sigma_ratio: Optional[float] = None,
         mode: str = "single",
-        max_tokens_limit: int = 64000
+        max_tokens_limit: Optional[int] = None
     ) -> List[SyntheticLogRecord]:
         """
         基于正态分布的自增益基准生成模式：
@@ -123,6 +128,8 @@ class BenchmarkBuilder:
         3. 对每个模板检查持久化槽位钩子：钩子齐全则 0 开销直接批量生成；缺失则调用大模型分析入库后生成；
         4. 支持 mode='single' (单个逐条处理，默认) 与 mode='batch' (批量合并请求，上限 64k tokens)。
         """
+        actual_sigma_ratio = sigma_ratio if sigma_ratio is not None else self.cfg.get("benchmark.normal_distribution.sigma_ratio", 0.3)
+        actual_tokens_limit = max_tokens_limit if max_tokens_limit is not None else self.cfg.get("llm.batch_prompt_token_limit", 64000)
         if n_templates <= 0:
             raise ValueError(f"n_templates 必须为正整数 (当前: {n_templates})")
         if n_generated < n_templates:
@@ -130,6 +137,8 @@ class BenchmarkBuilder:
 
         print(f"\n=======================================================")
         print(f"[*] 启动基于正态分布的基准日志生成引擎:")
+        repo_display = repo if repo else "全库多源混合 (All Repos)"
+        print(f"    • 目标开源仓库范围             : {repo_display}")
         print(f"    • 随机抽取模板数 (n_templates) : {n_templates}")
         print(f"    • 目标生成总行数 (n_generated) : {n_generated}")
         print(f"    • 期望均值行数 (Mean per tmpl) : {n_generated / n_templates:.2f} 行")
@@ -146,7 +155,7 @@ class BenchmarkBuilder:
 
         # 2. 生成严格求和等于 n_generated 的正态分布离散行数序列
         mu = n_generated / n_templates
-        sigma = max(1.0, mu * sigma_ratio)
+        sigma = max(1.0, mu * actual_sigma_ratio)
 
         raw = np.random.normal(loc=mu, scale=sigma, size=n_templates)
         raw = np.maximum(raw, 1.0)
@@ -176,12 +185,12 @@ class BenchmarkBuilder:
 
         # 3. 区分单条模式 vs 批量模式进行槽位钩子获取与装配
         if mode == "batch":
-            print(f"[*] 执行批量模式: 集中预检与批量生成持久化钩子 (Token上限: {max_tokens_limit:,})...")
+            print(f"[*] 执行批量模式: 集中预检与批量生成持久化钩子 (Token上限: {actual_tokens_limit:,})...")
             hooks_map = self.synthesizer.get_or_create_hooks_batch(
                 entries=sampled_entries,
                 use_llm=use_llm,
                 record_prompt=show_prompt,
-                max_tokens_limit=max_tokens_limit
+                max_tokens_limit=actual_tokens_limit
             )
 
             print("\n[*] 开始装配并生成各模板日志行:")
@@ -243,12 +252,14 @@ class BenchmarkBuilder:
         self,
         records: List[SyntheticLogRecord],
         dataset_name: str,
-        output_dir: str = "output"
+        output_dir: Optional[str] = None
     ) -> Dict[str, str]:
         """
         导出数据集为 LogHub 标准结构化 CSV 与纯原始日志文件。
         """
-        os.makedirs(output_dir, exist_ok=True)
+        target_output_dir = output_dir or self.cfg.get("storage.output_dir", "output")
+        os.makedirs(target_output_dir, exist_ok=True)
+        output_dir = target_output_dir
         csv_path = os.path.join(output_dir, f"{dataset_name}_structured.csv")
         log_path = os.path.join(output_dir, f"{dataset_name}.log")
         json_path = os.path.join(output_dir, f"{dataset_name}_detail.json")

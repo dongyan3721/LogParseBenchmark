@@ -37,9 +37,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from src.benchmark.builder import BenchmarkBuilder
 from src.evaluator.runner import EvaluationRunner
+from src.config import get_config
 
 
 def main():
+    cfg = get_config()
     parser = argparse.ArgumentParser(
         description="LogParseBenchmark: 基于模板量与行数正态分布仿真的独立基准生成流水线"
     )
@@ -48,18 +50,20 @@ def main():
     parser.add_argument("--n_generated", type=int, required=True, help="准备生成的总日志行数 (必填，按正态分布分配给各模板)")
 
     # 批量与单个模式控制 (默认单个)
-    parser.add_argument("--mode", type=str, default="single", choices=["single", "batch"], help="大模型生成模式: single (默认，逐条处理) 或 batch (批量合并，上限 64k tokens)")
+    parser.add_argument("--mode", type=str, default="single", choices=["single", "batch"], help="大模型生成模式: single (默认，逐条处理) 或 batch (批量合并)")
     parser.add_argument("--batch", dest="mode", action="store_const", const="batch", help="快捷开关: 启用批量大模型请求模式 (等同于 --mode batch)")
-    parser.add_argument("--max_tokens", type=int, default=64000, help="批量模式下单个 Prompt 的 Token 上限 (默认: 64000)")
+    parser.add_argument("--max_tokens", type=int, default=cfg.get("llm.batch_prompt_token_limit", 64000), help=f"批量模式下单个 Prompt 的 Token 上限 (默认: {cfg.get('llm.batch_prompt_token_limit', 64000)})")
 
     # 可选参数
-    parser.add_argument("--repo", type=str, default="zookeeper", help="目标系统代码仓库 (默认: zookeeper)")
+    parser.add_argument("--repo", type=str, default=None, help="目标系统代码仓库 (默认: None，从全库所有开源项目中抽样)")
     parser.add_argument("--use_llm", dest="use_llm", action="store_true", default=True, help="启用大模型分析并持久化入库 (默认开启)")
     parser.add_argument("--no_llm", dest="use_llm", action="store_false", help="禁用大模型分析，仅使用已持久化入库的钩子")
     parser.add_argument("--show-prompt", dest="show_prompt", action="store_true", help="是否将本次运行产生的所有 Prompt 保存为文件留档")
     parser.add_argument("--eval", action="store_true", help="是否在生成基准后立即启动 Drain 解析器进行精度评测")
     parser.add_argument("--dataset_name", type=str, default="", help="导出数据集文件名前缀 (默认自动生成)")
-    parser.add_argument("--output_dir", type=str, default="output", help="产物输出目录 (默认: output)")
+    parser.add_argument("--output_dir", type=str, default=cfg.get("storage.output_dir", "output"), help=f"产物输出目录 (默认: {cfg.get('storage.output_dir', 'output')})")
+    parser.add_argument("--sigma_ratio", type=float, default=cfg.get("benchmark.normal_distribution.sigma_ratio", 0.3), help="正态分布标准差比例系数 (默认: 0.3)")
+    parser.add_argument("--config", type=str, default=None, help="自定义 YAML 配置文件路径")
     args = parser.parse_args()
 
     t_start = time.time()
@@ -75,22 +79,24 @@ def main():
     print(f"[*] 拟生成总行数  : {args.n_generated} 行 (必填入参: --n_generated)")
     print(f"[*] 期望均值行数  : {args.n_generated / args.n_templates:.2f} 行/模板")
     print(f"[*] 请求驱动模式  : {'批量合并模式 (--mode batch, Token上限: ' + str(args.max_tokens) + ')' if args.mode == 'batch' else '单个模板逐条请求 (--mode single, 默认)'}")
-    print(f"[*] 来源仓库      : {args.repo}")
+    print(f"[*] 来源仓库      : {args.repo if args.repo else "全库多源混合 (All Repos)"}")
     print(f"[*] 大模型自动构建: {'已开启 (默认按需学习新模板入库)' if args.use_llm else '已禁用 (--no_llm 离线模式)'}")
     print(f"[*] Prompt 留档   : {'已开启 -> ' + prompt_run_dir if args.show_prompt else '未开启'}")
     print("-" * 65)
 
     # 1. 确定数据集命名
     if not args.dataset_name:
-        dataset_name = f"{args.repo}_normal_T{args.n_templates}_G{args.n_generated}_{run_ts}"
+        repo_prefix = args.repo if args.repo else "hybrid"
+        dataset_name = f"{repo_prefix}_normal_T{args.n_templates}_G{args.n_generated}_{run_ts}"
     else:
         dataset_name = args.dataset_name
 
     # 2. 初始化构建引擎并按正态分布生成金标数据
-    builder = BenchmarkBuilder()
+    builder = BenchmarkBuilder(config_path=args.config)
     records = builder.build_normal_distributed(
         n_templates=args.n_templates,
         n_generated=args.n_generated,
+        sigma_ratio=args.sigma_ratio,
         repo=args.repo,
         use_llm=args.use_llm,
         show_prompt=args.show_prompt,
@@ -110,7 +116,7 @@ def main():
     if args.eval:
         print("\n" + "-" * 65)
         print("[*] 正在执行闭环基准评测 (Baseline: Drain)...")
-        runner = EvaluationRunner()
+        runner = EvaluationRunner(config_path=args.config)
         metrics = runner.evaluate_csv(export_files["csv_path"])
 
     t_cost = time.time() - t_start

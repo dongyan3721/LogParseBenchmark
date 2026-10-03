@@ -1,7 +1,7 @@
 """
 知识库存储管理模块
 基于 SQLite 与 FTS5 全文索引实现 LogEntry 的持久化存储、批量写入与检索支持。
-新增：支持模板槽位持久化函数钩子 (slot_hooks) 的存储、检索与统计。
+新增：支持模板槽位持久化函数钩子 (slot_hooks) 的存储、检索与统计，全面标识开源项目来源 (repo)。
 """
 
 import sqlite3
@@ -34,8 +34,7 @@ class KnowledgeBaseDB:
 
             # 1. 主表：存储日志条目的完整结构化字段
             cursor.execute("""
-            CREATE TABLE IF NOT EXISTS log_entries (
-                log_id TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS log_entries (\n                log_id TEXT PRIMARY KEY,
                 repo TEXT NOT NULL,
                 file_path TEXT NOT NULL,
                 class_name TEXT NOT NULL,
@@ -69,18 +68,32 @@ class KnowledgeBaseDB:
             )
             """)
 
-            # 3. 槽位函数钩子持久化表：累积存储经过大模型分析或推断得到的槽位生成规则
+            # 3. 槽位函数钩子持久化表：累积存储经过大模型分析或推断得到的槽位生成规则，明确标注 repo 来源
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS slot_hooks (
                 log_id TEXT PRIMARY KEY,
                 template TEXT NOT NULL,
-                hooks_json TEXT NOT NULL,     -- 序列化的 List[SlotHook.to_dict()]
+                repo TEXT,                     -- 标识模板所属开源项目 (如 zookeeper, kafka, minio, kubernetes)
+                hooks_json TEXT NOT NULL,      -- 序列化的 List[SlotHook.to_dict()]
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_slot_hooks_template ON slot_hooks(template)")
 
+            # 动态迁移检查: 若原有表缺失 repo 字段，自动热添加并从 log_entries 回填
+            cursor.execute("PRAGMA table_info(slot_hooks)")
+            cols = [row["name"] for row in cursor.fetchall()]
+            if "repo" not in cols:
+                cursor.execute("ALTER TABLE slot_hooks ADD COLUMN repo TEXT")
+                cursor.execute("""
+                UPDATE slot_hooks 
+                SET repo = (SELECT repo FROM log_entries WHERE log_entries.log_id = slot_hooks.log_id)
+                WHERE repo IS NULL
+                """)
+                conn.commit()
+
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_slot_hooks_repo ON slot_hooks(repo)")
             conn.commit()
 
     def insert_batch(self, entries: List[LogEntry]) -> int:
@@ -127,19 +140,28 @@ class KnowledgeBaseDB:
 
     # ----------------- 槽位函数钩子持久化与检索 -----------------
 
-    def save_slot_hooks(self, log_id: str, template: str, hooks: List[Dict[str, Any]]):
-        """持久化保存某个日志条目的槽位函数钩子定义"""
+    def save_slot_hooks(self, log_id: str, template: str, hooks: List[Dict[str, Any]], repo: Optional[str] = None):
+        """持久化保存某个日志条目的槽位函数钩子定义，记录来源开源项目"""
+        if not repo:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT repo FROM log_entries WHERE log_id = ? LIMIT 1", (log_id,))
+                r = cursor.fetchone()
+                if r:
+                    repo = r["repo"]
+
         hooks_json = json.dumps(hooks, ensure_ascii=False)
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-            INSERT INTO slot_hooks (log_id, template, hooks_json, updated_at)
-            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            INSERT INTO slot_hooks (log_id, template, repo, hooks_json, updated_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
             ON CONFLICT(log_id) DO UPDATE SET
                 template = excluded.template,
+                repo = COALESCE(excluded.repo, slot_hooks.repo),
                 hooks_json = excluded.hooks_json,
                 updated_at = CURRENT_TIMESTAMP
-            """, (log_id, template, hooks_json))
+            """, (log_id, template, repo, hooks_json))
             conn.commit()
 
     def get_slot_hooks(self, log_id: str) -> Optional[List[Dict[str, Any]]]:
@@ -163,17 +185,24 @@ class KnowledgeBaseDB:
         return None
 
     def get_hook_stats(self) -> Dict[str, Any]:
-        """统计知识库中已积累的持久化钩子数量"""
+        """统计知识库中已积累的持久化钩子数量（含分项目统计）"""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) AS total FROM slot_hooks")
             total = cursor.fetchone()["total"]
-            return {"total_bound_hooks": total}
+
+            cursor.execute("SELECT COALESCE(repo, 'unknown') as repo, COUNT(*) as cnt FROM slot_hooks GROUP BY repo")
+            by_repo = {row["repo"]: row["cnt"] for row in cursor.fetchall()}
+
+            return {
+                "total_bound_hooks": total,
+                "by_repo": by_repo
+            }
 
     # ----------------- 检索与查询方法 -----------------
 
     def search_fts(self, query: str, repo: Optional[str] = None, log_level: Optional[str] = None, limit: int = 50) -> List[LogEntry]:
-        """利用 FTS5 进行 BM25 相关度排序的词法检索"""
+        """利用 FTS5 进行 BM25 相关度排序的词法检索。若未指定 repo，则跨全库所有开源项目检索"""
         safe_query = " ".join([f'"{token}"' for token in query.replace('"', '').split() if token])
         if not safe_query:
             return []
@@ -208,7 +237,7 @@ class KnowledgeBaseDB:
         min_params: Optional[int] = None,
         limit: int = 100
     ) -> List[LogEntry]:
-        """常规多条件组合过滤检索"""
+        """常规多条件组合过滤检索。若未指定 repo，跨全库检索"""
         sql = "SELECT * FROM log_entries WHERE 1=1"
         params: List[Any] = []
 
@@ -232,7 +261,7 @@ class KnowledgeBaseDB:
             return [self._row_to_entry(r) for r in rows]
 
     def sample_random_entries(self, n_templates: int, repo: Optional[str] = None) -> List[LogEntry]:
-        """随机筛选 n_templates 个不重复的日志模板条目"""
+        """随机筛选 n_templates 个不重复的日志模板条目。若 repo=None，则跨全库已收录系统混合抽样"""
         sql = "SELECT * FROM log_entries"
         params: List[Any] = []
         if repo:
@@ -248,7 +277,7 @@ class KnowledgeBaseDB:
             return [self._row_to_entry(r) for r in rows]
 
     def get_stats(self) -> Dict[str, Any]:
-        """获取知识库统计汇总数据"""
+        """获取知识库统计汇总数据（含仓库日志分布与钩子分布）"""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) AS total FROM log_entries")
@@ -263,11 +292,15 @@ class KnowledgeBaseDB:
             cursor.execute("SELECT COUNT(*) AS bound_hooks FROM slot_hooks")
             bound_hooks = cursor.fetchone()["bound_hooks"]
 
+            cursor.execute("SELECT COALESCE(repo, 'unknown') as repo, COUNT(*) as cnt FROM slot_hooks GROUP BY repo")
+            hooks_by_repo = {row["repo"]: row["cnt"] for row in cursor.fetchall()}
+
             return {
                 "total_entries": total,
                 "by_repo": by_repo,
                 "by_level": by_level,
-                "total_bound_hooks": bound_hooks
+                "total_bound_hooks": bound_hooks,
+                "hooks_by_repo": hooks_by_repo
             }
 
     def export_to_jsonl(self, jsonl_path: str = "data/knowledge_base.jsonl") -> int:

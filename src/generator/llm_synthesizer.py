@@ -22,6 +22,7 @@ from src.models import LogEntry
 from src.generator.hooks import SlotHook
 from src.generator.rule_manager import RuleHookManager
 from src.storage.db import KnowledgeBaseDB
+from src.config import get_config
 
 
 class LLMSynthesisError(RuntimeError):
@@ -72,23 +73,32 @@ class LLMParamSynthesizer:
     def __init__(
         self,
         db: Optional[KnowledgeBaseDB] = None,
-        db_path: str = "data/knowledge_base.db",
+        db_path: Optional[str] = None,
         env_path: str = ".env",
-        template_path: str = "templates/param_synthesis_prompt.md",
-        batch_template_path: str = "templates/param_synthesis_batch_prompt.md",
-        timeout: int = 45,
-        max_retries: int = 3
+        template_path: Optional[str] = None,
+        batch_template_path: Optional[str] = None,
+        timeout: Optional[int] = None,
+        max_retries: Optional[int] = None,
+        config_path: Optional[str] = None
     ):
-        self.db = db or KnowledgeBaseDB(db_path=db_path)
-        self.timeout = timeout
-        self.max_retries = max_retries
-        self.template_path = template_path
-        self.batch_template_path = batch_template_path
+        self.cfg = get_config(config_path)
+        actual_db_path = db_path or self.cfg.get("storage.db_path", "data/knowledge_base.db")
+        self.db = db or KnowledgeBaseDB(db_path=actual_db_path)
+        self.timeout = timeout if timeout is not None else self.cfg.get("llm.timeout_seconds", 45)
+        self.max_retries = max_retries if max_retries is not None else self.cfg.get("llm.max_retries", 3)
+        self.single_max_tokens = self.cfg.get("llm.single_max_tokens", 2048)
+        self.batch_max_tokens = self.cfg.get("llm.batch_max_tokens", 4096)
+        self.batch_prompt_token_limit = self.cfg.get("llm.batch_prompt_token_limit", 64000)
+        self.temperature = self.cfg.get("llm.temperature", 0)
+        self.thinking_type = self.cfg.get("llm.thinking.type", "disabled")
+        self.response_format_type = self.cfg.get("llm.response_format.type", "json_object")
+        self.template_path = template_path or self.cfg.get("llm.prompt_templates.single", "templates/param_synthesis_prompt.md")
+        self.batch_template_path = batch_template_path or self.cfg.get("llm.prompt_templates.batch", "templates/param_synthesis_batch_prompt.md")
         self.rule_manager = RuleHookManager.get_instance()
         self.api_key, self.end_point, self.model = self._load_env(env_path)
         self.is_configured = bool(self.api_key and self.end_point and self.model)
-        self.prompt_template = self._load_prompt_template(template_path)
-        self.batch_prompt_template = self._load_prompt_template(batch_template_path)
+        self.prompt_template = self._load_prompt_template(self.template_path)
+        self.batch_prompt_template = self._load_prompt_template(self.batch_template_path)
 
         # 记录本次运行中产生的所有 Prompt 详情 (供 --show-prompt 归档)
         self.recorded_prompts: List[Dict[str, Any]] = []
@@ -273,7 +283,8 @@ class LLMParamSynthesizer:
             self.db.save_slot_hooks(
                 log_id=entry.log_id,
                 template=entry.template,
-                hooks=[h.to_dict() for h in llm_hooks]
+                hooks=[h.to_dict() for h in llm_hooks],
+                repo=entry.repo
             )
             display_types = [h.hook_id if h.hook_type == "hook_id" else "custom_code" for h in llm_hooks]
             print(f"  [🧠 大模型学习新钩子并持久化入库] {entry.template} -> {display_types}")
@@ -319,8 +330,9 @@ class LLMParamSynthesizer:
         entries: List[LogEntry],
         use_llm: bool = True,
         record_prompt: bool = True,
-        max_tokens_limit: int = 64000
+        max_tokens_limit: Optional[int] = None
     ) -> Dict[str, List[SlotHook]]:
+        token_limit = max_tokens_limit if max_tokens_limit is not None else self.batch_prompt_token_limit
         """
         批量合并请求逻辑：
         1. 优先从 SQLite 缓存中检索所有已有的持久化钩子（0 API 开销）；
@@ -385,7 +397,7 @@ class LLMParamSynthesizer:
         for e in pending_entries:
             test_chunk = current_chunk + [e]
             _, est_tokens = self.format_batch_prompt(test_chunk)
-            if est_tokens > max_tokens_limit and len(current_chunk) > 0:
+            if est_tokens > token_limit and len(current_chunk) > 0:
                 chunks.append(current_chunk)
                 current_chunk = [e]
             else:
@@ -393,7 +405,7 @@ class LLMParamSynthesizer:
         if current_chunk:
             chunks.append(current_chunk)
 
-        print(f"[*] 动态 Token 打包完成: 待处理 {len(pending_entries)} 个模板已划分为 {len(chunks)} 个请求批次 (Token 上限: {max_tokens_limit:,})")
+        print(f"[*] 动态 Token 打包完成: 待处理 {len(pending_entries)} 个模板已划分为 {len(chunks)} 个请求批次 (Token 上限: {token_limit:,})")
 
         # 4. 逐个批次发送合并请求并入库
         for chunk_idx, chunk in enumerate(chunks, 1):
@@ -414,7 +426,8 @@ class LLMParamSynthesizer:
                         self.db.save_slot_hooks(
                             log_id=entry.log_id,
                             template=entry.template,
-                            hooks=[h.to_dict() for h in hooks]
+                            hooks=[h.to_dict() for h in hooks],
+                            repo=entry.repo
                         )
                         results[entry.log_id] = hooks
                         display_types = [h.hook_id if h.hook_type == "hook_id" else "custom_code" for h in hooks]
@@ -478,11 +491,7 @@ class LLMParamSynthesizer:
             messages = [
                 {
                     "role": "system",
-                    "content": (
-                        "You are an expert system logging analyst and code generator. "
-                        "Analyze the provided batch of logging statements. "
-                        "Output ONLY a raw JSON array of objects, one for each input item, matching the output specification."
-                    )
+                    "content": "只输出合法 JSON，不要输出任何解释、Markdown、代码块。"
                 },
                 {"role": "user", "content": prompt_text}
             ]
@@ -504,12 +513,13 @@ class LLMParamSynthesizer:
             payload = {
                 "model": self.model,
                 "messages": messages,
-                "temperature": 0.2 if attempt == 1 else min(0.6, 0.2 + 0.15 * (attempt - 1)),
+                "temperature": 0,
                 "max_tokens": 4096
             }
-            # 对 DeepSeek 系列模型（以及兼容 OpenAI 协议的模型），添加 response_format 确保输出合法的 JSON 对象
+            # 对 DeepSeek 系列模型（以及兼容 OpenAI 协议的模型），关闭思考并要求 json_object 输出
             if "deepseek" in self.model.lower() or "deepseek" in self.end_point.lower():
                 payload["response_format"] = {"type": "json_object"}
+                payload["thinking"] = {"type": "disabled"}
 
             try:
                 # 1. 发送网络请求
@@ -694,13 +704,7 @@ class LLMParamSynthesizer:
             messages = [
                 {
                     "role": "system",
-                    "content": (
-                        "You are an expert system logging analyst and code generator. "
-                        "Given source code context and available rule hook IDs, output a valid JSON array "
-                        "of hook specifications. For standard entities, reuse an existing rule hook_id. "
-                        "For domain-specific entities, provide Python code defining `def generate() -> str:`. "
-                        "Output ONLY raw JSON array without markdown formatting."
-                    )
+                    "content": "只输出合法 JSON，不要输出任何解释、Markdown、代码块。"
                 },
                 {"role": "user", "content": prompt_text}
             ]
@@ -722,12 +726,13 @@ class LLMParamSynthesizer:
             payload = {
                 "model": self.model,
                 "messages": messages,
-                "temperature": 0.2 if attempt == 1 else min(0.6, 0.2 + 0.15 * (attempt - 1)),
+                "temperature": 0,
                 "max_tokens": 2048
             }
-            # 对 DeepSeek 系列模型（以及兼容 OpenAI 协议的模型），添加 response_format 确保输出合法的 JSON 对象
+            # 对 DeepSeek 系列模型（以及兼容 OpenAI 协议的模型），关闭思考并要求 json_object 输出
             if "deepseek" in self.model.lower() or "deepseek" in self.end_point.lower():
                 payload["response_format"] = {"type": "json_object"}
+                payload["thinking"] = {"type": "disabled"}
 
             try:
                 # 1. 网络请求与超时处理

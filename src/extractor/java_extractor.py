@@ -13,6 +13,7 @@ import re
 from typing import List, Optional, Tuple, Dict, Any
 import javalang
 from src.models import LogEntry
+from src.config import get_config
 
 
 class JavaLogExtractor:
@@ -24,10 +25,11 @@ class JavaLogExtractor:
     LOGGER_QUALIFIERS = {"log", "logger", "LOG", "LOGGER", "s_logger"}
     MAX_CONTEXT_TOKENS = 5000
 
-    def __init__(self, repo_name: str, repo_path: str, max_context_tokens: int = 5000):
+    def __init__(self, repo_name: str, repo_path: str, max_context_tokens: Optional[int] = None):
+        self.cfg = get_config()
         self.repo_name = repo_name
         self.repo_path = repo_path
-        self.max_context_tokens = max_context_tokens
+        self.max_context_tokens = max_context_tokens if max_context_tokens is not None else self.cfg.get("extractor.max_context_tokens", 5000)
 
     def extract_repo(self) -> List[LogEntry]:
         """

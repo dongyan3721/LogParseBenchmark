@@ -1,0 +1,76 @@
+# ==============================================================================
+# LogParseBenchmark 全局配置文件 (config.yml)
+# 集中管理系统非敏感配置：模型超参、Token 上限、上下文窗口、算法阈值与路径等
+# 注：敏感凭据 (如 API_KEY 等) 仍严格隔离保存在根目录下的 .env 文件中
+# ==============================================================================
+
+# 大模型参数合成引擎配置
+llm:
+  # 生成温度 (设为 0，启用确定性解码，确保 JSON 输出稳定)
+  temperature: 0
+  # 请求超时时间 (秒)
+  timeout_seconds: 180
+  # 失败自动重试最大次数
+  max_retries: 3
+  # 单条模式生成 Token 上限
+  single_max_tokens: 4096
+  # 批量合并模式生成 Token 上限
+  batch_max_tokens: 8192
+  # 批量合并请求单个 Prompt 预算上限 (Token)
+  batch_prompt_token_limit: 64000
+  # 思考链模式配置 (关闭以获得极速、稳定的纯 JSON 返回)
+  thinking:
+    type: "disabled"
+  # 响应格式协议约束
+  response_format:
+    type: "json_object"
+  # 提示词模板路径
+  prompt_templates:
+    single: "templates/param_synthesis_prompt.md"
+    batch: "templates/param_synthesis_batch_prompt.md"
+
+# 数据与知识库持久化存储配置
+storage:
+  # SQLite 知识库存储路径
+  db_path: "data/knowledge_base.db"
+  # JSONL 全量导出路径
+  jsonl_path: "data/knowledge_base.jsonl"
+  # 基准数据集导出目录
+  output_dir: "output"
+  # 提示词日志留档根目录
+  prompt_dir: "prompt"
+
+# 源码日志提取器配置 (Java / Go)
+extractor:
+  # 提取内联方法函数体上下文的最大 Token 预算
+  max_context_tokens: 5000
+  # 扫描时忽略的子目录列表
+  skip_dirs:
+    - "vendor"
+    - "third_party"
+    - ".github"
+    - "build"
+    - "target"
+    - ".git"
+
+# 基准评测集生成引擎配置
+benchmark:
+  # 意图驱动生成默认目标条数
+  default_count: 50
+  # 正态分布长尾长短序列仿真配置
+  normal_distribution:
+    # 离散高斯分布标准差比例系数 (sigma = mu * sigma_ratio)
+    sigma_ratio: 0.3
+  # 生产运维工作负载比例配置 (用于意图平衡抽样)
+  workload_balance:
+    info_ratio: 0.70    # 稳态正常日志 (INFO, DEBUG, TRACE)
+    warn_ratio: 0.15    # 告警预警日志 (WARN)
+    error_ratio: 0.15   # 异常故障日志 (ERROR)
+
+# 标杆解析器评测配置 (Baseline Evaluator)
+evaluator:
+  drain:
+    # 固定树深 (Depth)
+    depth: 4
+    # 模板相似度阈值 (Similarity Threshold)
+    similarity_threshold: 0.5

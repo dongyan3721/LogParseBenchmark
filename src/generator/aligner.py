@@ -89,10 +89,20 @@ class LogAligner:
         thread_name = random.choice(self.SAMPLE_THREADS)
         component = entry.class_name
 
-        # 4. 模拟标准 ZooKeeper Log4j 完整日志行格式:
-        # 2026-10-02 10:15:32,451 [myid:1] - INFO  [main:ZooKeeperServer@182] - Update ...
-        peer_id = random.randint(1, 3)
-        raw_log = f"{full_ts} [myid:{peer_id}] - {entry.log_level:<5} [{thread_name}:{component}@{entry.line_number}] - {content}"
+        # 4. 模拟不同开源系统的真实完整日志行格式:
+        repo_lower = (entry.repo or "").lower()
+        if repo_lower == "zookeeper":
+            peer_id = random.randint(1, 3)
+            raw_log = f"{full_ts} [myid:{peer_id}] - {entry.log_level:<5} [{thread_name}:{component}@{entry.line_number}] - {content}"
+        elif repo_lower == "kafka":
+            raw_log = f"[{full_ts}] {entry.log_level:<5} [{thread_name}] ({component}:{entry.line_number}) - {content}"
+        elif repo_lower in ("kubernetes", "k8s"):
+            ts_short = date_str.replace("-", "")[4:] + " " + time_str.replace(",", ".")
+            raw_log = f"{entry.log_level[0]}{ts_short} {random.randint(1000, 9999)} {component}.go:{entry.line_number}] {content}"
+        elif repo_lower == "minio":
+            raw_log = f"{full_ts} [{entry.log_level}] ({component}:{entry.line_number}) {content}"
+        else:
+            raw_log = f"{full_ts} - {entry.log_level:<5} [{thread_name}:{component}@{entry.line_number}] - {content}"
 
         event_id = f"{event_id_prefix}{entry.line_number}"
 
