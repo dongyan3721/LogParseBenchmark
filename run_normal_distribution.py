@@ -9,11 +9,14 @@
 优先复用已持久化的槽位函数钩子；若模板槽位缺失钩子则调用大模型分析并写入数据库，实现知识积累。
 
 用法示例：
-    # 随机抽取 8 个模板，按正态分布生成 40 行日志并执行 Drain 评测
+    # 随机抽取 8 个模板，按正态分布生成 40 行日志并执行 Drain 评测 (默认开启大模型)
     /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 8 --n_generated 40 --eval
 
-    # 启用大模型进行全新模板分析并开启 Prompt 留档
-    /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 10 --n_generated 100 --use_llm --show-prompt --eval
+    # 开启 Prompt 详细留档
+    /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 10 --n_generated 100 --show-prompt --eval
+
+    # 纯离线模式 (仅复用已入库钩子)
+    /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 8 --n_generated 40 --no_llm --eval
 """
 
 import os
@@ -39,7 +42,8 @@ def main():
 
     # 可选参数
     parser.add_argument("--repo", type=str, default="zookeeper", help="目标系统代码仓库 (默认: zookeeper)")
-    parser.add_argument("--use_llm", action="store_true", help="是否在槽位钩子缺失时启用 .env 中的 DeepSeek 大模型进行分析入库")
+    parser.add_argument("--use_llm", dest="use_llm", action="store_true", default=True, help="启用大模型分析并持久化入库 (默认开启)")
+    parser.add_argument("--no_llm", dest="use_llm", action="store_false", help="禁用大模型分析，仅使用已持久化入库的钩子")
     parser.add_argument("--show-prompt", dest="show_prompt", action="store_true", help="是否将本次运行产生的所有 Prompt 保存为文件留档")
     parser.add_argument("--eval", action="store_true", help="是否在生成基准后立即启动 Drain 解析器进行精度评测")
     parser.add_argument("--dataset_name", type=str, default="", help="导出数据集文件名前缀 (默认自动生成)")
@@ -59,7 +63,7 @@ def main():
     print(f"[*] 拟生成总行数  : {args.n_generated} 行 (必填入参: --n_generated)")
     print(f"[*] 期望均值行数  : {args.n_generated / args.n_templates:.2f} 行/模板")
     print(f"[*] 来源仓库      : {args.repo}")
-    print(f"[*] 大模型自动构建: {'已启用 (仅在槽位缺失钩子时分析入库)' if args.use_llm else '已禁用 (纯规则启发式)'}")
+    print(f"[*] 大模型自动构建: {'已开启 (默认按需学习新模板入库)' if args.use_llm else '已禁用 (--no_llm 离线模式)'}")
     print(f"[*] Prompt 留档   : {'已开启 -> ' + prompt_run_dir if args.show_prompt else '未开启'}")
     print("-" * 65)
 

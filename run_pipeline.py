@@ -4,11 +4,14 @@
 进行生产工作负载比例抽样（70% 稳态 / 15% 告警 / 15% 异常），并通过持久化函数钩子/大模型生成金标数据集并执行评测。
 
 用法示例：
-    # 基础意图检索生成 50 条日志并执行 Drain 评测
+    # 基础意图检索生成 50 条日志并执行 Drain 评测 (默认开启大模型)
     /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "分布式选举与会话管理" --count 50 --eval
 
     # 启用大模型进行全新模板分析并开启 Prompt 留档
-    /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "ZNode权限与配额管理" --count 30 --use_llm --show-prompt --eval
+    /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "ZNode权限与配额管理" --count 30 --show-prompt --eval
+
+    # 纯离线模式 (仅复用已入库钩子)
+    /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "分布式选举与会话管理" --count 50 --no_llm --eval
 """
 
 import os
@@ -29,7 +32,8 @@ def main():
     parser.add_argument("--query", type=str, default="分布式选举与会话管理", help="自然语言场景意图检索词")
     parser.add_argument("--count", type=int, default=50, help="生成日志条目数 (默认: 50)")
     parser.add_argument("--repo", type=str, default="zookeeper", help="目标系统代码仓库 (默认: zookeeper)")
-    parser.add_argument("--use_llm", action="store_true", help="是否在槽位钩子缺失时启用 .env 中的 DeepSeek 大模型进行分析入库")
+    parser.add_argument("--use_llm", dest="use_llm", action="store_true", default=True, help="启用大模型自动分析未收录模板的槽位钩子 (默认开启)")
+    parser.add_argument("--no_llm", dest="use_llm", action="store_false", help="禁用大模型分析，仅使用已持久化入库的钩子")
     parser.add_argument("--show-prompt", dest="show_prompt", action="store_true", help="是否将本次运行产生的所有 Prompt 保存为文件留档")
     parser.add_argument("--eval", action="store_true", help="是否在生成基准后立即启动 Drain 解析器进行精度评测")
     parser.add_argument("--dataset_name", type=str, default="", help="导出数据集文件名前缀 (默认自动生成)")
@@ -48,7 +52,7 @@ def main():
     print(f"[*] 场景意图      : {args.query}")
     print(f"[*] 来源仓库      : {args.repo}")
     print(f"[*] 目标生成行数  : {args.count}")
-    print(f"[*] 大模型自动构建: {'已启用 (仅在槽位缺失钩子时分析入库)' if args.use_llm else '已禁用 (纯规则启发式)'}")
+    print(f"[*] 大模型自动构建: {'已开启 (默认按需学习新模板入库)' if args.use_llm else '已禁用 (--no_llm 离线模式)'}")
     print(f"[*] Prompt 留档   : {'已开启 -> ' + prompt_run_dir if args.show_prompt else '未开启'}")
     print("-" * 65)
 
@@ -60,12 +64,11 @@ def main():
 
     # 2. 初始化构建引擎并生成金标数据
     builder = BenchmarkBuilder()
-    records = builder.build(
+    records = builder.build_by_query(
         query=args.query,
-        repo=args.repo,
         count=args.count,
+        repo=args.repo,
         use_llm=args.use_llm,
-        enable_workload_balance=True,
         show_prompt=args.show_prompt,
         prompt_dir=prompt_run_dir
     )

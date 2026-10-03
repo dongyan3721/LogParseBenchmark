@@ -1,215 +1,158 @@
 """
-持久化函数钩子引擎 (Persistent Function Hook Engine)
-定义作用于日志模板各个占位槽 (<*>) 的可复用参数生成钩子 (SlotHook)。
-支持根据规范动态生成具备高随机性与真实感的系统实体（IP、端口、Session、Zxid、路径、异常等），
-并支持序列化存储与重构。
+持久化函数钩子核心数据模型 (Persistent Slot Hook Engine)
+支持双轨路由机制：
+1. 引用公共规则钩子 (type='hook_id'): 路由至 rule_hooks 目录由对应模块执行 generate()；
+2. 自定义代码钩子 (type='code'): 包含独立合法的 Python 代码，动态编译并执行内部的 generate() 函数。
+完全剔除硬编码猜词启发式规则 (如 id_{rand}, val_{rand} 等虚假生成)，确保下游训练数据真实可信。
 """
 
 import random
-import time
 import uuid
+import time
 import re
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional
+from src.generator.rule_manager import RuleHookManager
 
 
-class HookRegistry:
+class CodeHook:
     """
-    函数钩子注册表：提供各类系统实体的动态生成逻辑。
-    每个钩子函数每次调用均可生成崭新、合法的动态数据。
+    针对大模型生成的定制 Python 代码钩子执行器
+    执行隔离编译并提取内部的 generate() -> str 函数
     """
 
-    SAMPLE_IPS = [
-        "192.168.1.10", "192.168.1.11", "192.168.1.12", "192.168.1.15",
-        "10.0.0.21", "10.0.0.22", "10.0.0.23", "10.0.0.35",
-        "127.0.0.1", "172.16.0.5", "172.16.0.8", "172.16.0.12"
-    ]
+    def __init__(self, code: str):
+        self.code = code.strip()
+        self._func = None
+        self._compile()
 
-    ZK_STATES = ["LOOKING", "FOLLOWING", "LEADING", "OBSERVING"]
-    CONNECTION_STATES = ["CONNECTED", "DISCONNECTED", "CONNECTING", "EXPIRED", "AUTH_FAILED"]
+    def _compile(self):
+        # 预先注入常用的标准库模块至执行命名空间
+        scope = {
+            "random": random,
+            "uuid": uuid,
+            "time": time,
+            "re": re,
+        }
+        try:
+            exec(self.code, scope, scope)
+            if "generate" in scope and callable(scope["generate"]):
+                self._func = scope["generate"]
+            else:
+                raise ValueError("自定义 Python 钩子代码中未定义合法的 callable `generate()` 函数！")
+        except Exception as e:
+            raise ValueError(f"编译自定义 Python 钩子代码失败: {e}\n代码内容:\n{self.code}")
 
-    SAMPLE_ZNODES = [
-        "/zookeeper/config",
-        "/services/order-service",
-        "/services/payment-gateway",
-        "/election/n_0000000001",
-        "/election/n_0000000002",
-        "/brokers/ids/1",
-        "/config/topics/events",
-        "/cluster/nodes/node-1",
-        "/test/removeWatches"
-    ]
-
-    SAMPLE_EXCEPTIONS = [
-        "java.io.IOException: Connection reset by peer",
-        "org.apache.zookeeper.KeeperException$SessionExpiredException: KeeperErrorCode = SessionExpired",
-        "java.net.ConnectException: Connection refused",
-        "java.net.SocketTimeoutException: Read timed out",
-        "org.apache.zookeeper.KeeperException$NodeExistsException: KeeperErrorCode = NodeExists",
-        "java.io.FileNotFoundException: /tmp/jaas.conf (Permission denied)"
-    ]
-
-    @classmethod
-    def generate_by_spec(cls, hook_type: str, params: Optional[Dict[str, Any]] = None) -> str:
-        """根据钩子类型及配置参数生成动态实体值"""
-        params = params or {}
-        ht = hook_type.lower()
-
-        # 1. 网络与地址类
-        if ht == "ipv4":
-            return random.choice(params.get("pool", cls.SAMPLE_IPS))
-        elif ht == "port":
-            if "choices" in params and params["choices"]:
-                return str(random.choice(params["choices"]))
-            if "default" in params:
-                return str(params["default"])
-            min_p = params.get("min", 2000)
-            max_p = params.get("max", 60000)
-            return str(random.randint(min_p, max_p))
-        elif ht == "socket_addr":
-            ip = random.choice(cls.SAMPLE_IPS)
-            port = params.get("port", random.choice([2181, 2888, 3888, random.randint(30000, 60000)]))
-            return f"/{ip}:{port}"
-
-        # 2. 分布式系统唯一标识符
-        elif ht == "session_id":
-            prefix = params.get("prefix", random.randint(1, 9))
-            suffix = random.randint(0x1000000000000, 0xFFFFFFFFFFFFF)
-            return f"0x{prefix}{suffix:x}"
-        elif ht == "zxid":
-            epoch = params.get("epoch", random.randint(1, 10))
-            counter = random.randint(1, 500)
-            return f"0x{epoch:x}{counter:08x}"
-        elif ht == "node_id" or ht == "peer_id":
-            max_peers = params.get("max_peers", 5)
-            return str(random.randint(1, max_peers))
-        elif ht == "uuid":
-            return str(uuid.uuid4())
-
-        # 3. 存储与路径类
-        elif ht == "znode_path":
-            prefix = params.get("prefix", "")
-            if prefix:
-                rand_id = random.randint(1, 99)
-                return f"{prefix.rstrip('/')}/node-{rand_id}" if not prefix.endswith(str(rand_id)) else prefix
-            return random.choice(params.get("choices", cls.SAMPLE_ZNODES))
-        elif ht == "file_path":
-            dir_path = params.get("dir", "/var/lib/zookeeper/data/version-2")
-            name = params.get("name", "snapshot")
-            zxid = cls.generate_by_spec("zxid")[2:]
-            return f"{dir_path.rstrip('/')}/{name}.{zxid}"
-
-        # 4. Java 对象实例表示 (如 类名@内存哈希)
-        elif ht == "object_instance":
-            class_name = params.get("class_name", "java.lang.Object")
-            # 模拟类似 @1a2b3c4d 的内存哈希
-            hex_hash = f"{random.randint(0x10000000, 0xFFFFFFFF):08x}"
-            if "state_pattern" in params:
-                state_desc = params["state_pattern"].format(
-                    session=cls.generate_by_spec("session_id"),
-                    timeout=random.choice([10000, 20000, 30000])
-                )
-                return f"{class_name} [{state_desc}]"
-            return f"{class_name}@{hex_hash}"
-
-        # 5. 枚举选择器 (Enum / Categorical Choices)
-        elif ht == "enum_choice":
-            choices = params.get("choices", ["DEFAULT", "CUSTOM"])
-            return str(random.choice(choices))
-
-        # 6. 异常与错误消息
-        elif ht == "exception_message":
-            exc_class = params.get("class_name", "java.io.IOException")
-            msg = params.get("message", "Operation failed")
-            if "file_pattern" in params:
-                f_path = params["file_pattern"].replace("{uuid}", str(uuid.uuid4())[:8])
-                return f"{exc_class}: {f_path} ({msg})"
-            return f"{exc_class}: {msg}"
-
-        # 7. 格式化模板钩子
-        elif ht == "formatted_pattern":
-            pattern = params.get("pattern", "val_{rand}")
-            rand_val = random.randint(100, 999)
-            hex_val = f"{random.randint(0x1000, 0xFFFF):x}"
-            return pattern.replace("{rand}", str(rand_val)).replace("{hex}", hex_val)
-
-        # 8. 时间、布尔与数值
-        elif ht == "duration_ms":
-            return str(random.choice(params.get("choices", [100, 200, 500, 1000, 2000, 3000, 5000, 10000])))
-        elif ht == "boolean":
-            return random.choice(["true", "false"])
-        elif ht == "number":
-            min_v = params.get("min", 1)
-            max_v = params.get("max", 1024)
-            return str(random.randint(min_v, max_v))
-
-        # 兜底通用字符串
-        return f"val_{random.randint(100, 999)}"
-
-    @classmethod
-    def infer_default_hook(cls, var_name: str, code_context: str = "") -> "SlotHook":
-        """
-        在未接入大模型或大模型离线时，根据变量名与上下文启发式推断并绑定默认钩子
-        """
-        v = var_name.lower()
-        c = code_context.lower()
-
-        if any(k in v for k in ["session", "clientid", "sessionid"]):
-            return SlotHook(0, "session_id", {})
-        elif any(k in v for k in ["zxid", "txnid"]):
-            return SlotHook(0, "zxid", {})
-        elif "port" in v:
-            return SlotHook(0, "port", {"choices": [2181, 2888, 3888, 8080]})
-        elif any(k in v for k in ["addr", "sock", "remote", "channel", "host"]):
-            return SlotHook(0, "socket_addr", {})
-        elif any(k in v for k in ["myid", "peerid", "serverid", "leader"]):
-            return SlotHook(0, "node_id", {"max_peers": 5})
-        elif any(k in v for k in ["path", "znode"]):
-            return SlotHook(0, "znode_path", {})
-        elif any(k in v for k in ["file", "snapshot"]):
-            return SlotHook(0, "file_path", {})
-        elif any(k in v for k in ["time", "timeout", "delay", "latency"]):
-            return SlotHook(0, "duration_ms", {})
-        elif any(k in v for k in ["enable", "isvalid", "success", "failed", "flag"]):
-            return SlotHook(0, "boolean", {})
-        elif any(k in v for k in ["size", "count", "num", "length", "capacity", "limit"]):
-            return SlotHook(0, "number", {"min": 1, "max": 1024})
-        elif "state" in v:
-            choices = cls.ZK_STATES if "election" in c or "quorum" in c else cls.CONNECTION_STATES
-            return SlotHook(0, "enum_choice", {"choices": choices})
-        elif any(k in v for k in ["exception", "error", "throwable", "cause"]):
-            return SlotHook(0, "enum_choice", {"choices": cls.SAMPLE_EXCEPTIONS})
-
-        return SlotHook(0, "formatted_pattern", {"pattern": f"{var_name}_{{rand}}"})
+    def generate(self) -> str:
+        if self._func is None:
+            self._compile()
+        val = self._func()
+        return str(val)
 
 
 class SlotHook:
     """
-    单个参数占位槽位绑定的持久化生成钩子。
-    包含槽位索引、钩子类别、生成器参数以及执行方法。
+    单个参数占位槽位 (<*>) 绑定的生成钩子。
+    支持：
+    - type="hook_id": 路由到 rule_hooks/ 公共规则库中的对应钩子
+    - type="code": 动态编译执行大模型针对该槽位编写的专属 Python 逻辑代码
     """
 
-    def __init__(self, slot_index: int, hook_type: str, params: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        slot_index: int,
+        hook_type: str,  # "hook_id" 或 "code"
+        hook_id: Optional[str] = None,
+        code: Optional[str] = None,
+        rule_manager: Optional[RuleHookManager] = None
+    ):
         self.slot_index = slot_index
-        self.hook_type = hook_type
-        self.params = params or {}
+        self.hook_type = hook_type.lower()
+        self.hook_id = hook_id
+        self.code = code
+        self.rule_manager = rule_manager or RuleHookManager.get_instance()
+        self._code_executor: Optional[CodeHook] = None
+
+        if self.hook_type == "code" and self.code:
+            self._code_executor = CodeHook(self.code)
 
     def generate(self) -> str:
-        """调用注册表中的对应生成函数，吐出崭新的实体参数"""
-        return HookRegistry.generate_by_spec(self.hook_type, self.params)
+        """
+        根据类型执行实体值生成
+        若为 hook_id 则多路由一层到 rule_hooks 模块；若为 code 则执行专属生成代码
+        """
+        if self.hook_type == "hook_id":
+            if not self.hook_id:
+                raise ValueError(f"槽位 #{self.slot_index} 配置为 hook_id 但未指定具体的 hook_id！")
+            return self.rule_manager.execute_hook(self.hook_id)
+        elif self.hook_type == "code":
+            if self._code_executor is None:
+                if not self.code:
+                    raise ValueError(f"槽位 #{self.slot_index} 配置为 code 但未提供有效代码！")
+                self._code_executor = CodeHook(self.code)
+            return self._code_executor.generate()
+        else:
+            raise ValueError(f"未知的钩子类型: '{self.hook_type}' (仅支持 'hook_id' 与 'code')")
 
     def to_dict(self) -> Dict[str, Any]:
-        """序列化为 JSON 兼容字典"""
-        return {
+        """序列化为 JSON 字典以便存入 SQLite"""
+        d = {
             "slot_index": self.slot_index,
-            "hook_type": self.hook_type,
-            "params": self.params
+            "type": self.hook_type,
         }
+        if self.hook_type == "hook_id":
+            d["hook_id"] = self.hook_id
+        elif self.hook_type == "code":
+            d["code"] = self.code
+        return d
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "SlotHook":
-        """从字典还原 SlotHook 实例"""
-        return cls(
-            slot_index=data.get("slot_index", 0),
-            hook_type=data.get("hook_type", "formatted_pattern"),
-            params=data.get("params", {})
-        )
+    def from_dict(cls, data: Dict[str, Any], rule_manager: Optional[RuleHookManager] = None) -> "SlotHook":
+        """
+        从数据库 JSON 数据还原 SlotHook 实例。
+        包含双轨多层路由判断，并向前兼容早期生成的旧版本字段。
+        """
+        mgr = rule_manager or RuleHookManager.get_instance()
+        slot_index = data.get("slot_index", 0)
+
+        # 1. 显式 type 字段判断
+        t = data.get("type", "").lower()
+        if t == "hook_id" or "hook_id" in data:
+            hid = data.get("hook_id") or data.get("value")
+            return cls(slot_index=slot_index, hook_type="hook_id", hook_id=hid, rule_manager=mgr)
+        elif t == "code" or "code" in data:
+            code_str = data.get("code") or data.get("value")
+            return cls(slot_index=slot_index, hook_type="code", code=code_str, rule_manager=mgr)
+
+        # 2. 向前兼容旧版字段 (hook_type)
+        old_ht = data.get("hook_type", "").lower()
+        # 别名映射处理
+        alias_map = {
+            "node_id": "peer_id",
+            "number": "integer",
+            "exception_message": "exception_msg"
+        }
+        mapped_id = alias_map.get(old_ht, old_ht)
+
+        if mgr.has_hook(mapped_id):
+            return cls(slot_index=slot_index, hook_type="hook_id", hook_id=mapped_id, rule_manager=mgr)
+
+        if "def generate" in old_ht:
+            return cls(slot_index=slot_index, hook_type="code", code=old_ht, rule_manager=mgr)
+
+        # 若是旧版 enum_choice 或 object_instance
+        params = data.get("params", {})
+        if old_ht == "enum_choice" and "choices" in params:
+            choices = params["choices"]
+            code_snippet = f"import random\ndef generate() -> str:\n    return random.choice({choices!r})"
+            return cls(slot_index=slot_index, hook_type="code", code=code_snippet, rule_manager=mgr)
+
+        if old_ht == "object_instance":
+            class_name = params.get("class_name", "java.lang.Object")
+            code_snippet = (
+                f"import random\ndef generate() -> str:\n"
+                f"    hex_hash = f'{{random.randint(0x10000000, 0xFFFFFFFF):08x}}'\n"
+                f"    return f'{class_name}@{{hex_hash}}'"
+            )
+            return cls(slot_index=slot_index, hook_type="code", code=code_snippet, rule_manager=mgr)
+
+        raise ValueError(f"无法识别的槽位钩子持久化定义: {data}")

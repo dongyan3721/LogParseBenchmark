@@ -1,7 +1,7 @@
 # Parameter Slot Hook Synthesis Prompt Template
 
 You are a distributed systems and software logging expert.
-Given the following logging statement, method context, and code information from repository '{repo}', analyze the source code and define a reusable, dynamic **Function Hook** specification for each `<*>` slot so that the system can generate realistic test values repeatedly.
+Given the following logging statement, enclosing method context, and code information from repository '{repo}', your task is to analyze the source code and define a reusable, dynamic **Parameter Slot Hook** for each of the {param_count} `<*>` slots.
 
 ---
 
@@ -23,28 +23,47 @@ Given the following logging statement, method context, and code information from
 
 ---
 
-## 3. Supported Hook Types & Specifications
-Map each of the {param_count} `<*>` slots to the most appropriate generator hook specification:
+## 3. 已有公共规则钩子库 (Available Rule Hook Catalog)
+系统已内置以下常用参数生成规则。在提示词构建时由程序自动扫描规则库生成：
 
-- `{"slot_index": 0, "hook_type": "ipv4", "params": {}}` -> Generates IPv4 addresses.
-- `{"slot_index": 0, "hook_type": "port", "params": {"choices": [3888, 2888, 2181]}}` -> Generates valid port numbers.
-- `{"slot_index": 0, "hook_type": "socket_addr", "params": {"port": 2181}}` -> Generates `/IP:Port` socket strings.
-- `{"slot_index": 0, "hook_type": "session_id", "params": {}}` -> Generates 64-bit hex session IDs (e.g. 0x10000a23b400001).
-- `{"slot_index": 0, "hook_type": "zxid", "params": {}}` -> Generates ZooKeeper transaction IDs (e.g. 0x100000001).
-- `{"slot_index": 0, "hook_type": "node_id", "params": {"max_peers": 5}}` -> Generates cluster peer IDs (1, 2, 3).
-- `{"slot_index": 0, "hook_type": "znode_path", "params": {"prefix": "/path"}}` -> Generates ZNode hierarchical paths.
-- `{"slot_index": 0, "hook_type": "file_path", "params": {"dir": "...", "name": "snapshot"}}` -> Generates snapshot or log file paths.
-- `{"slot_index": 0, "hook_type": "object_instance", "params": {"class_name": "Full.Class.Name"}}` -> Generates object references (e.g. `Class@1a2b3c4d`).
-- `{"slot_index": 0, "hook_type": "enum_choice", "params": {"choices": ["OptionA", "OptionB"]}}` -> Randomly chooses from discrete state/enum options.
-- `{"slot_index": 0, "hook_type": "duration_ms", "params": {"choices": [1000, 3000, 5000]}}` -> Generates timeout or latency in ms.
-- `{"slot_index": 0, "hook_type": "boolean", "params": {}}` -> Generates true / false.
-- `{"slot_index": 0, "hook_type": "number", "params": {"min": 1, "max": 1024}}` -> Generates counts or buffer sizes.
-- `{"slot_index": 0, "hook_type": "exception_message", "params": {"class_name": "java.io.IOException", "message": "Connection refused"}}` -> Generates exception error strings.
+{available_rule_hooks}
 
 ---
 
-## 4. Synthesis Output Requirement
-1. The template contains EXACTLY **{param_count}** `<*>` placeholder(s).
-2. Output a valid JSON array containing EXACTLY **{param_count}** Hook specification objects, one for each `<*>` slot in ascending slot_index (0 to {param_count_minus_one}).
-3. Ground each hook deeply in the provided method logic, variable types, and domain conventions.
-4. Output ONLY the raw JSON array. Do NOT output any markdown backticks, surrounding text, or explanation.
+## 4. 槽位钩子决策指引 (Hook Selection & Generation Directives)
+
+对于模板中的每个 `<*>` 槽位，你拥有两种提供方式：
+
+### 选项 A: 优先复用已有规则钩子 (`hook_id`) —— **强力推荐**
+如果槽位能够使用上述“已有公共规则钩子库”中的某种规则生成（如 IP 地址、MAC 地址、UUID、端口号、会话 Session ID、事务 Zxid、ZNode 路径、文件路径、布尔值、耗时等），**必须直接选择对应的 `hook_id`**！不必也不要重新编写冗余的 Python 代码。
+
+### 选项 B: 编写自定义 Python 生成代码 (`code`)
+当且仅当现有规则库无法满足该槽位时（例如系统特有的状态枚举、特定类的对象字符串表达、特定鉴权表达式格式如 CIDR IP 范围、特定结构体参数等），请为该槽位编写一段独立合法的 Python 代码：
+1. 代码中**必须定义 `def generate() -> str:` 函数**；
+2. 函数必须动态返回符合真实生产环境语义的随机实体字符串；
+3. 可以使用 `import random`、`import uuid`、`import time` 等 Python 标准库以实现每次调用产出高随机性、真实可信的数据；
+4. **绝对禁止**生成类似 `id_123`, `val_456`, `foo_789` 等虚假占位字符串！
+
+---
+
+## 5. 输出规范 (Output Specification)
+请直接输出一个合法的 JSON 数组，包含恰好 **{param_count}** 个对象，按 `slot_index` 递增排列 (0 到 {param_count_minus_one})：
+
+```json
+[
+  {
+    "slot_index": 0,
+    "type": "hook_id",
+    "hook_id": "session_id"
+  },
+  {
+    "slot_index": 1,
+    "type": "code",
+    "code": "import random\ndef generate() -> str:\n    return random.choice(['192.168.1.0/24', '10.0.0.1/32'])"
+  }
+]
+```
+
+**重要约束**：
+- 仅输出纯 JSON 数组，严禁包含任何前缀文字、后缀解释或 Markdown 格式包裹（如 ```json ）。
+- 确保 JSON 格式合法无误，字符串中的反斜杠与换行符已正确转义。

@@ -110,7 +110,7 @@ class JavaLogExtractor:
                 logger_name=qualifier or "this",
                 template=template,
                 raw_pattern=raw_pattern,
-                param_count=len(params),
+                param_count=template.count("<*>"),
                 parameters=params,
                 code_context=context_snippet,
                 docstring=docstring,

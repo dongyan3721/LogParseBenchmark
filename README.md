@@ -1,61 +1,59 @@
 # LogParseBenchmark: 全自动代码驱动的日志解析金标生成系统
 
-本项目通过 **“源码 AST 语义分析 + 函数级上下文抽取 + 知识库混合检索 (RAG) + 持久化函数钩子自增益体系 + 正态分布仿真生成 + 真实日志对齐”** 的全流程，全自动构建高保真、可定制、带细粒度实体标注的新一代日志解析（Log Parsing）基准评测体系（Benchmark），并在经典日志解析标杆 **Drain** 上实现了端到端精度评测闭环。
+本项目通过 **“源码 AST 语义分析 + 函数级上下文抽取 + 知识库混合检索 (RAG) + 基于规则钩子与大模型定制代码的双轨自增益生成 + 真实日志对齐”** 的全流程，构建高保真、可定制、带细粒度实体标注的新一代日志解析（Log Parsing）基准评测体系（Benchmark），并在经典日志解析标杆 **Drain** 上实现了端到端精度评测闭环。
 
 ---
 
-## 1. 两套独立的业务流水线启动脚本
+## 1. 核心架构升级：规则复用与定制代码双轨路由引擎
 
-根据不同的使用场景，项目严格拆分为了两个互不干扰的独立入口脚本：
+系统**彻底移除了所有硬编码猜词推断（禁止生成 `id_xxx`, `aclExpr_xxx` 等虚假占位字符串）**，实现了高度自增益与高保真的参数生成体系：
+
+1. **公共规则钩子目录 (`src/generator/rule_hooks/`)**：
+   - 包含 `ipv4`, `mac_address`, `uuid`, `port`, `socket_addr`, `session_id`, `zxid`, `znode_path`, `file_path`, `duration_ms`, `boolean`, `integer`, `exception_msg`, `peer_id` 等高频实体生成规则。
+   - 每个模块包含固定注释块 `HOOK_ID` 与 `DESCRIPTION`，支持任意扩展。
+2. **程序化扫描与提示词自动注入 (`RuleHookManager`)**：
+   - 每次合成 Prompt 时，程序自动扫描该目录，将所有可用规则的身份与功能注入提示词。
+3. **大模型决策与数据库存储**：
+   - **优先复用**：若槽位属于已有规则类型，直接输出 `hook_id`，不生成冗余代码；
+   - **定制代码**：特定领域复杂逻辑（如特定 CIDR 格式、专有结构体）输出包含 `def generate() -> str:` 的独立 Python `code`；
+   - 均持久化存入 SQLite `slot_hooks` 表。
+4. **取值多层路由分发**：
+   - 若为 `hook_id`：多路由一层至 `rule_hooks` 模块执行；
+   - 若为 `code`：动态隔离编译执行自定义代码。
+
+---
+
+## 2. 两套独立的业务流水线启动脚本
 
 | 流水线脚本 | 业务定位与驱动方式 | 核心入参规范 |
 | :--- | :--- | :--- |
+| **`run_normal_distribution.py`** | **正态分布模板与行数仿真生成**：从库中随机抽选若干模板，按高斯正态分布分配行数（均值附近多、两端少），模拟真实长尾工作负载 | **`--n_templates <模板数>` (必填)**<br>**`--n_generated <总行数>` (必填)** |
 | **`run_pipeline.py`** | **意图检索驱动基准生成**：按自然语言场景从知识库进行 FTS5 全文召回，并执行稳态/告警/异常工作负载均衡组合 | `--query <场景意图>`<br>`--count <生成行数>` |
-| **`run_normal_distribution.py`** | **正态分布模板与行数仿真生成**：从库中随机抽选若干模板，按高斯正态分布分配行数（均值附近多、两端少），模拟生产长尾工作负载 | **`--n_templates <模板数>` (必填)**<br>**`--n_generated <总行数>` (必填)** |
 
----
-
-## 2. 运行环境配置 (Environment Settings)
-
-- **工作目录**：`/Users/santa_antilles/Desktop/LogParseBenchmark`
-- **指定 Python 解释器**：`/opt/miniconda3/envs/torchdl/bin/python`（Python 3.13.9，Conda `torchdl` 环境）
-- **大模型接口**：配置文件存放在 `.env`，内置 DeepSeek 模型配置与端点。
-- **已安装核心库**：`javalang` (0.13.0)、`numpy`、`torch`、`transformers`、`sqlite3` (FTS5)。
+> **提示**：两套流水线均**默认开启大模型智能学习**（遇到新模板自动分析入库并复用；已收录模板 0 API 开销秒级完成）。若需纯离线运行可追加 `--no_llm`。
 
 ---
 
 ## 3. 一键运行命令与演示 (CLI Usage)
 
-### 3.1 独立流水线 A：正态分布模板与行数仿真模式
+### 3.1 正态分布模板与行数仿真模式
 ```bash
-# 随机抽取 8 个模板，按正态分布生成 40 行日志并执行 Drain 评测 (两个必须入参)
+# 随机抽取 8 个模板，按正态分布生成 40 行日志并执行 Drain 评测 (默认开启大模型按需入库)
 /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 8 --n_generated 40 --eval
 
-# 开启大模型自动入库与 Prompt 归档
-/opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 10 --n_generated 50 --use_llm --show-prompt --eval
+# 开启 Prompt 详细留档
+/opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 10 --n_generated 50 --show-prompt --eval
 ```
 
-### 3.2 独立流水线 B：自然语言意图检索驱动模式
+### 3.2 自然语言意图检索驱动模式
 ```bash
 # 基于意图检索生成 50 条相关日志并评测
 /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "分布式选举与会话管理" --count 50 --eval
-
-# 针对特定模块生成基准并开启大模型
-/opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "ZNode权限与配额管理" --count 30 --use_llm --show-prompt --eval
 ```
 
 ---
 
-## 4. 持久化函数钩子自增益机制 (Persistent Slot Hooks)
-
-无论通过哪套流水线，底层均统一走自增益累积路线：
-1. **优先查库**：检查 SQLite `slot_hooks` 表是否已有该模板的生成钩子；
-2. **命中缓存 (0 API 消耗)**：直接调用本地函数钩子，**毫秒级极速交付**，每次调用均产出崭新、合法的随机实体值；
-3. **缺失学习**：发起大模型请求，由 LLM 分析内联函数代码（≤ 5000 Token），输出槽位函数钩子定义并**持久化入库**，下一次遇到自动转为高速复用路径。
-
----
-
-## 5. 交付文件清单 (Outputs)
+## 4. 交付文件清单 (Outputs)
 
 - **标准结构化金标 CSV**：`output/<dataset>_structured.csv`（符合 LogHub 规范）
 - **原始输入日志文本**：`output/<dataset>.log`

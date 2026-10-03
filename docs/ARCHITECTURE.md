@@ -12,34 +12,49 @@
 
 ---
 
-## 2. 独立流水线分工与调用说明 (Dual Independent Pipelines)
+## 2. 槽位函数钩子生成与双轨多层路由架构 (Dual-Track Slot Hook Engine)
 
-系统严格解耦了两套不同业务逻辑的启动脚本：
+系统彻底移除了早期的硬编码猜词推断（如 `id_{rand}`, `aclExpr_{rand}` 等虚假 mock），重构为“公共规则复用 + 定制代码生成”的双轨自增益体系：
 
-### 2.1 脚本 A：意图驱动检索流水线 (`run_pipeline.py`)
-- **适用场景**：用户给定宏观领域/运维意图（如“分布式选举与会话管理”、“ZNode配额限制”），系统在知识库中进行 FTS5 关键词检索，并按生产运维比例（70% 稳态 / 15% 告警 / 15% 异常）进行组合构建。
-- **调用方式**：
-  ```bash
-  /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "分布式选举与会话管理" --count 50 --eval
+### 2.1 公共规则钩子库 (`src/generator/rule_hooks/`)
+- 目录下每个独立的 `.py` 文件代表一个通用实体生成规则（如 `ipv4.py`, `mac_address.py`, `uuid.py`, `port.py`, `session_id.py`, `zxid.py`, `znode_path.py` 等）。
+- **固定文件头注释规范**：
+  ```python
+  """
+  HOOK_ID: <见名知意唯一标识符>
+  DESCRIPTION: <生成实体的自然语言功能描述与示例>
+  """
   ```
+- **自动扫描与提示词注入 (`RuleHookManager`)**：
+  系统在构建提示词时动态扫描该目录，提取所有可用规则的 `HOOK_ID` 与 `DESCRIPTION`，直接渲染到 Prompt 的“已有公共规则钩子库”章节中。
 
-### 2.2 脚本 B：正态分布仿真流水线 (`run_normal_distribution.py`)
-- **适用场景**：用于评测解析器在典型长尾工作负载（非均匀分布）下的性能表现。
-- **两个必须入参**：
-  - `--n_templates`：随机从知识库中筛选的模板条数 (必填)；
-  - `--n_generated`：准备生成的总日志行数 (必填)；
-- **核心算法**：
-  - 均值 $\mu = \text{n\_generated} / \text{n\_templates}$，标准差 $\sigma = \max(1.0, \mu \times 0.3)$；
-  - 采样离散高斯正态分布 $\mathcal{N}(\mu, \sigma^2)$，确保大多数模板生成的行数紧密聚拢在均值附近，少数模板偏多，少数模板偏少，且全量模板行数之和严格等于 $\text{n\_generated}$。
+### 2.2 大模型双轨输出与存储决策
+提示词明确指引大模型：
+1. **优先复用原则 (`hook_id`)**：若槽位属于已知通用实体（IP/MAC/UUID/端口/Session/Zxid/路径等），直接指定对应的 `hook_id`，避免重复生成代码；
+2. **自定义代码原则 (`code`)**：当现有规则库无法满足时（如特定鉴权 CIDR 掩码、特定业务枚举、特定结构体描述等），由大模型编写包含 `def generate() -> str:` 的独立合法 Python 代码。
+3. **数据库存储**：SQLite `slot_hooks` 表统一存储序列化的钩子规格（支持 `type="hook_id"` 与 `type="code"`）。
+
+### 2.3 取值多层路由分发机制
+从数据库读取钩子后，执行两层路由生成：
+- **`hook_id` 路由**：多路由一层至 `RuleHookManager.execute_hook(hook_id)`，调用对应公共模块的 `generate()`；
+- **`code` 路由**：动态隔离编译执行自定义代码块中的 `generate()` 函数。
+
+---
+
+## 3. 两套独立的业务流水线启动脚本
+
+### 3.1 脚本 A：正态分布仿真流水线 (`run_normal_distribution.py`)
+- **适用场景**：模拟生产非均匀长尾工作负载，严格由两个必须参数驱动：
+  - `--n_templates`：随机从知识库抽取的模板数量；
+  - `--n_generated`：拟生成的总日志行数（满足高斯正态分布 $\mathcal{N}(\mu, \sigma^2)$，总和严格等于目标数）。
 - **调用方式**：
   ```bash
   /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 8 --n_generated 40 --eval
   ```
 
----
-
-## 3. 持久化函数钩子自增益体系 (Persistent Slot Hook Engine)
-无论通过哪套流水线，底层均统一走自增益累积路线：
-1. **优先查库**：检查 SQLite `slot_hooks` 表是否已有该模板的生成钩子。
-2. **已存在**：直接调用本地函数钩子，**0 API 开销，毫秒级快速生成并交付**。每次调用产出崭新、随机的动态实体值。
-3. **未存在**：发起大模型请求，由 LLM 分析内联函数代码（≤ 5000 Token），输出槽位函数钩子定义并**持久化入库**，下一次遇到自动转为高速复用路径。
+### 3.2 脚本 B：意图驱动检索流水线 (`run_pipeline.py`)
+- **适用场景**：用户给定宏观运维场景意图，在知识库中进行 FTS5 全文召回并按 70% 稳态 / 15% 告警 / 15% 异常组合。
+- **调用方式**：
+  ```bash
+  /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "分布式选举与会话管理" --count 50 --eval
+  ```
