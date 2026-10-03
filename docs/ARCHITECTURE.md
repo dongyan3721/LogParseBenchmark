@@ -41,20 +41,42 @@
 
 ---
 
-## 3. 两套独立的业务流水线启动脚本
+## 3. 大模型请求驱动模式：单个 (Single) 与 64k 批量 (Batch) 双轨支持
 
-### 3.1 脚本 A：正态分布仿真流水线 (`run_normal_distribution.py`)
+为了大幅削减网络 I/O 延迟与 API 调用额外开销，系统原生支持**单个逐条处理**与**批量合并请求**两种模式：
+
+### 3.1 默认模式：单个模板逐条处理 (`--mode single`)
+- **运行特征**：流水线按顺序对每个未收录模板单独发起一次 LLM 请求；
+- **兼容性**：完全向后兼容原有逻辑，执行逻辑直观轻量。
+
+### 3.2 高效模式：64k Token 动态分块批量请求 (`--mode batch` 或 `--batch`)
+- **运行特征**：
+  1. 预检待处理的模板列表，已收录项直接走 0 开销本地缓存；
+  2. 待学习的新模板集合按照 **64k Token 上限** (`--max_tokens 64000`) 进行动态打包（Dynamic Chunking）；
+  3. 将单条提示词转化为包含多个 Item 的数组提示词 (`templates/param_synthesis_batch_prompt.md`)；
+  4. 单次请求大模型返回对应全部 Item 的槽位规范数组，一次性写入数据库；
+  5. 若遇到解析异常自动携带纠错提示进行重试（最多 3 次）；若批次最终失败则自动平滑降级为单条处理，兼具极高速度与鲁棒性。
+
+---
+
+## 4. 两套独立的业务流水线启动脚本
+
+### 4.1 脚本 A：正态分布仿真流水线 (`run_normal_distribution.py`)
 - **适用场景**：模拟生产非均匀长尾工作负载，严格由两个必须参数驱动：
   - `--n_templates`：随机从知识库抽取的模板数量；
   - `--n_generated`：拟生成的总日志行数（满足高斯正态分布 $\mathcal{N}(\mu, \sigma^2)$，总和严格等于目标数）。
 - **调用方式**：
   ```bash
+  # 默认单个模式
   /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 8 --n_generated 40 --eval
+
+  # 批量合并请求模式 (64k Token 上限)
+  /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 15 --n_generated 60 --batch --eval
   ```
 
-### 3.2 脚本 B：意图驱动检索流水线 (`run_pipeline.py`)
+### 4.2 脚本 B：意图驱动检索流水线 (`run_pipeline.py`)
 - **适用场景**：用户给定宏观运维场景意图，在知识库中进行 FTS5 全文召回并按 70% 稳态 / 15% 告警 / 15% 异常组合。
 - **调用方式**：
   ```bash
-  /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "分布式选举与会话管理" --count 50 --eval
+  /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "分布式选举与会话管理" --count 50 --batch --eval
   ```

@@ -4,6 +4,9 @@
 支持两大生成模式：
 1. 意图驱动检索生成模式 (build)
 2. 模板量 (n_templates) 与日志行数 (n_generated) 正态分布随机抽样生成模式 (build_normal_distributed)
+支持大模型调用的两大驱动模式：
+- single: 单个模板逐条处理 (默认)
+- batch: 批量合并请求 (Token 上限 64k，自动分块打包)
 """
 
 import os
@@ -40,12 +43,15 @@ class BenchmarkBuilder:
         use_llm: bool = False,
         enable_workload_balance: bool = True,
         show_prompt: bool = False,
-        prompt_dir: Optional[str] = None
+        prompt_dir: Optional[str] = None,
+        mode: str = "single",
+        max_tokens_limit: int = 64000
     ) -> List[SyntheticLogRecord]:
         """
         根据自然语言意图检索条目并全自动合成对齐金标数据集。
+        支持 mode='single' (默认) 与 mode='batch' (批量合并请求)。
         """
-        print(f"[*] 正在为查询意图检索日志原型: '{query}' (目标数量: {count}, 仓库: {repo})...")
+        print(f"[*] 正在为查询意图检索日志原型: '{query}' (目标数量: {count}, 仓库: {repo})...\")")
         
         # 1. 分层工作负载检索候选条目
         entries = self.retriever.retrieve_for_intent(
@@ -58,16 +64,32 @@ class BenchmarkBuilder:
 
         initial_hooks_count = self.db.get_hook_stats().get("total_bound_hooks", 0)
 
-        # 2. 逐条生成具体参数并装配为完整金标记录
+        # 2. 生成具体参数并装配为完整金标记录
         records: List[SyntheticLogRecord] = []
-        for i, entry in enumerate(entries, 1):
-            params = self.synthesizer.synthesize_parameters(
-                entry,
+
+        if mode == "batch":
+            print(f"[*] 大模型调用模式: 批量合并模式 (Batch Mode, Token 上限: {max_tokens_limit:,})")
+            hooks_map = self.synthesizer.get_or_create_hooks_batch(
+                entries=entries,
                 use_llm=use_llm,
-                record_prompt=show_prompt
+                record_prompt=show_prompt,
+                max_tokens_limit=max_tokens_limit
             )
-            record = self.aligner.assemble_record(line_id=i, entry=entry, params=params)
-            records.append(record)
+            for i, entry in enumerate(entries, 1):
+                hooks = hooks_map.get(entry.log_id, [])
+                params = [(h.generate(), h.hook_type) for h in hooks]
+                record = self.aligner.assemble_record(line_id=i, entry=entry, params=params)
+                records.append(record)
+        else:
+            print(f"[*] 大模型调用模式: 单个模板逐条处理模式 (Single Mode, 默认)")
+            for i, entry in enumerate(entries, 1):
+                params = self.synthesizer.synthesize_parameters(
+                    entry,
+                    use_llm=use_llm,
+                    record_prompt=show_prompt
+                )
+                record = self.aligner.assemble_record(line_id=i, entry=entry, params=params)
+                records.append(record)
 
         final_hooks_count = self.db.get_hook_stats().get("total_bound_hooks", 0)
         newly_learned = final_hooks_count - initial_hooks_count
@@ -90,13 +112,16 @@ class BenchmarkBuilder:
         use_llm: bool = True,
         show_prompt: bool = False,
         prompt_dir: Optional[str] = None,
-        sigma_ratio: float = 0.3
+        sigma_ratio: float = 0.3,
+        mode: str = "single",
+        max_tokens_limit: int = 64000
     ) -> List[SyntheticLogRecord]:
         """
         基于正态分布的自增益基准生成模式：
         1. 必须入参：n_templates (随机从库中挑选的模板条数) 与 n_generated (拟生成的 log 总行数)；
         2. 各模板生成的日志行数满足均值为 n_generated / n_templates 的离散正态分布；
-        3. 对每个模板检查持久化槽位钩子：钩子齐全则 0 开销直接批量生成；缺失则调用大模型分析入库后生成。
+        3. 对每个模板检查持久化槽位钩子：钩子齐全则 0 开销直接批量生成；缺失则调用大模型分析入库后生成；
+        4. 支持 mode='single' (单个逐条处理，默认) 与 mode='batch' (批量合并请求，上限 64k tokens)。
         """
         if n_templates <= 0:
             raise ValueError(f"n_templates 必须为正整数 (当前: {n_templates})")
@@ -109,6 +134,7 @@ class BenchmarkBuilder:
         print(f"    • 目标生成总行数 (n_generated) : {n_generated}")
         print(f"    • 期望均值行数 (Mean per tmpl) : {n_generated / n_templates:.2f} 行")
         print(f"    • 大模型生成钩子 (use_llm)     : {'已启用 (按需学习)' if use_llm else '已禁用 (纯规则兜底)'}")
+        print(f"    • 请求驱动模式 (Mode)           : {'批量合并请求 (Batch, 64k Token上限)' if mode == 'batch' else '单个模板逐条处理 (Single, 默认)'}")
         print(f"=======================================================")
 
         # 1. 随机从数据库中抽取 n_templates 个不重复的模板
@@ -145,34 +171,59 @@ class BenchmarkBuilder:
 
         initial_hooks_count = self.db.get_hook_stats().get("total_bound_hooks", 0)
 
-        # 3. 逐个模板处理：判断钩子完整性 -> 缺失调 LLM 学习并持久化 -> 批量产出指定行数
         records: List[SyntheticLogRecord] = []
         global_line_id = 1
 
-        print("\n[*] 开始执行模板钩子解析与日志生成流水线:")
-        for idx, (entry, count_for_tmpl) in enumerate(zip(sampled_entries, counts), 1):
-            # 获取或动态创建该模板各个槽位的函数钩子
-            hooks = self.synthesizer.get_or_create_hooks(
-                entry,
+        # 3. 区分单条模式 vs 批量模式进行槽位钩子获取与装配
+        if mode == "batch":
+            print(f"[*] 执行批量模式: 集中预检与批量生成持久化钩子 (Token上限: {max_tokens_limit:,})...")
+            hooks_map = self.synthesizer.get_or_create_hooks_batch(
+                entries=sampled_entries,
                 use_llm=use_llm,
-                record_prompt=show_prompt
+                record_prompt=show_prompt,
+                max_tokens_limit=max_tokens_limit
             )
 
-            # 打印当前模板分配情况
-            tmpl_preview = (entry.template[:60] + "...") if len(entry.template) > 60 else entry.template
-            print(f"  [{idx:02d}/{n_templates:02d}] 模板: {tmpl_preview} | 槽位数: {entry.param_count} | 计划生成: {count_for_tmpl} 行")
+            print("\n[*] 开始装配并生成各模板日志行:")
+            for idx, (entry, count_for_tmpl) in enumerate(zip(sampled_entries, counts), 1):
+                hooks = hooks_map.get(entry.log_id, [])
+                tmpl_preview = (entry.template[:60] + "...") if len(entry.template) > 60 else entry.template
+                slot_c = entry.template.count("<*>")
+                print(f"  [{idx:02d}/{n_templates:02d}] 模板: {tmpl_preview} | 槽位数: {slot_c} | 计划生成: {count_for_tmpl} 行")
 
-            # 循环生成该模板分配的 count_for_tmpl 条互不相同的具体真实日志
-            for _ in range(count_for_tmpl):
-                # 每次执行钩子函数均产出崭新的随机实体值
-                params = [(h.generate(), h.hook_type) for h in hooks]
-                record = self.aligner.assemble_record(
-                    line_id=global_line_id,
-                    entry=entry,
-                    params=params
+                for _ in range(count_for_tmpl):
+                    params = [(h.generate(), h.hook_type) for h in hooks]
+                    record = self.aligner.assemble_record(
+                        line_id=global_line_id,
+                        entry=entry,
+                        params=params
+                    )
+                    records.append(record)
+                    global_line_id += 1
+
+        else:
+            print("[*] 执行单条模式: 逐个模板处理并生成日志行 (Single Mode, 默认)...")
+            print("\n[*] 开始执行模板钩子解析与日志生成流水线:")
+            for idx, (entry, count_for_tmpl) in enumerate(zip(sampled_entries, counts), 1):
+                hooks = self.synthesizer.get_or_create_hooks(
+                    entry,
+                    use_llm=use_llm,
+                    record_prompt=show_prompt
                 )
-                records.append(record)
-                global_line_id += 1
+
+                tmpl_preview = (entry.template[:60] + "...") if len(entry.template) > 60 else entry.template
+                slot_c = entry.template.count("<*>")
+                print(f"  [{idx:02d}/{n_templates:02d}] 模板: {tmpl_preview} | 槽位数: {slot_c} | 计划生成: {count_for_tmpl} 行")
+
+                for _ in range(count_for_tmpl):
+                    params = [(h.generate(), h.hook_type) for h in hooks]
+                    record = self.aligner.assemble_record(
+                        line_id=global_line_id,
+                        entry=entry,
+                        params=params
+                    )
+                    records.append(record)
+                    global_line_id += 1
 
         final_hooks_count = self.db.get_hook_stats().get("total_bound_hooks", 0)
         newly_learned = final_hooks_count - initial_hooks_count
@@ -207,7 +258,7 @@ class BenchmarkBuilder:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             for r in records:
-                writer.writerow(r.to_loghub_row())
+                writer.writerow(r.to_loghub_row())\
 
         with open(log_path, "w", encoding="utf-8") as f:
             for r in records:

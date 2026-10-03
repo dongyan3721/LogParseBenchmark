@@ -1,6 +1,6 @@
 # LogParseBenchmark 闭环开发待办清单 (TODO.md)
 
-已全面实现从“源码 AST 抽取”、“规则钩子库与大模型双轨多层路由”、“正态分布随机长尾仿真与意图驱动双流水线”、“动态参数合成与真值对齐”，到“Drain 解析标杆评测”的全流程闭环。
+已全面实现从“源码 AST 抽取”、“规则钩子库与大模型双轨多层路由”、“64k Token 动态分块批量大模型请求优化”、“正态分布随机长尾仿真与意图驱动双流水线”、“动态参数合成与真值对齐”，到“Drain 解析标杆评测”的全流程闭环。
 
 ---
 
@@ -24,20 +24,21 @@
   - 明确“优先复用已有规则 `hook_id`”与“特定业务编写合法 Python `code`”的决策逻辑。
   - 增强 JSON 容错提取（`<think>` 标签剥离、`strict=False` 支持代码换行、尾随逗号自愈、`ast.literal_eval` 降级支持）。
   - 引入指数退避自动重试机制（默认最多重试 3 次，遇到格式错误附带纠错上下文重提）。
-- [x] **Step 2.5: 双轨多层路由取值 (`src/generator/hooks.py`)**
-  - 数据库存取支持 `hook_id` 与 `code`；
-  - 读取时若是 `hook_id` 则多路由一层至对应规则模块，若是 `code` 则隔离编译执行动态 `generate()`。
 
 ---
 
-## 阶段三：两套独立流水线开发与默认大模型配置 (已完成)
-- [x] **Step 3.1: 正态分布仿真流水线脚本 (`run_normal_distribution.py`)**
+## 阶段三：批量请求优化与两套独立流水线开发 (已完成)
+- [x] **Step 3.1: 64k Token 动态打包批量模式 (`templates/param_synthesis_batch_prompt.md`, `src/generator/llm_synthesizer.py`)**
+  - 将单条提示词请求转化为数组结构提示词，单次请求大模型同时分析多个模板。
+  - 保守 Token 估算算法动态打包，严格保证每个批次请求不超过 64k Tokens (`max_tokens_limit=64000`)。
+  - 批量模式遇解析异常自动支持纠错重试与平滑单条降级兜底。
+- [x] **Step 3.2: 正态分布仿真流水线脚本 (`run_normal_distribution.py`)**
   - 严格以 `--n_templates` 和 `--n_generated` 为两个必须入参，按离散高斯正态分布 $\mathcal{N}(\mu, \sigma^2)$ 分配行数。
-  - 默认开启大模型智能学习（已收录模板 0 API 开销秒级完成，未收录模板自动分析入库并复用；支持 `--no_llm`）。
-- [x] **Step 3.2: 意图驱动流水线脚本 (`run_pipeline.py`)**
-  - 专注于根据自然语言场景（`--query`）进行语义召回与工作负载组合生成。
-- [x] **Step 3.3: 规范化输出与自洽校验**：自动生成 LogHub 标准结构化 CSV、原始 `.log` 文件以及实体级 `.json`。
-- [x] **Step 3.4: 提示词工程留档**：支持 `--show-prompt` 留档至 `prompt/run-{timestamp}/` 并加入 `.gitignore`。
+  - 支持 `--mode single` (默认单个) 与 `--mode batch` / `--batch` (批量合并)。
+- [x] **Step 3.3: 意图驱动流水线脚本 (`run_pipeline.py`)**
+  - 专注于根据自然语言场景（`--query`）进行语义召回与工作负载组合生成，同步支持 `--batch` 批量模式。
+- [x] **Step 3.4: 规范化输出与自洽校验**：自动生成 LogHub 标准结构化 CSV、原始 `.log` 文件以及实体级 `.json`。
+- [x] **Step 3.5: 提示词工程留档**：支持 `--show-prompt` 留档至 `prompt/run-{timestamp}/` 并加入 `.gitignore`。
 
 ---
 

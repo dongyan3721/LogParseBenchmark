@@ -7,7 +7,8 @@ LLM 语义参数合成与持久化函数钩子引擎 (Persistent Hook Synthesize
 4. 检索取值时进行双轨多层路由：若为 hook_id 则路由至 rule_hooks 模块执行，若为 code 则动态编译执行其 generate() 函数；
 5. 彻底去除硬编码猜词推断 (id_{rand} 等)，确保生成的日志数据 100% 真实、合法、可信；
 6. 严格保全所有直接失败证据：API 状态码、原始返回文本、JSON 解析异常、槽位数量不匹配等均清晰呈现；
-7. 全链路高容错与多轮自动重试加固：支持 <think> 思考链剥离、非严格 JSON 容错提取，遇到解析失败时自动重试与纠错重提。
+7. 全链路高容错与多轮自动重试加固：支持 <think> 思考链剥离、非严格 JSON 容错提取，遇到解析失败时自动重试与纠错重提；
+8. 支持单个模式 (single) 与 64k Token 动态分块的批量模式 (batch)，将多次小请求合并为单次批量数组请求。
 """
 
 import os
@@ -74,17 +75,20 @@ class LLMParamSynthesizer:
         db_path: str = "data/knowledge_base.db",
         env_path: str = ".env",
         template_path: str = "templates/param_synthesis_prompt.md",
-        timeout: int = 30,
+        batch_template_path: str = "templates/param_synthesis_batch_prompt.md",
+        timeout: int = 45,
         max_retries: int = 3
     ):
         self.db = db or KnowledgeBaseDB(db_path=db_path)
         self.timeout = timeout
         self.max_retries = max_retries
         self.template_path = template_path
+        self.batch_template_path = batch_template_path
         self.rule_manager = RuleHookManager.get_instance()
         self.api_key, self.end_point, self.model = self._load_env(env_path)
         self.is_configured = bool(self.api_key and self.end_point and self.model)
         self.prompt_template = self._load_prompt_template(template_path)
+        self.batch_prompt_template = self._load_prompt_template(batch_template_path)
 
         # 记录本次运行中产生的所有 Prompt 详情 (供 --show-prompt 归档)
         self.recorded_prompts: List[Dict[str, Any]] = []
@@ -121,12 +125,19 @@ class LLMParamSynthesizer:
         if os.path.exists(template_path):
             with open(template_path, "r", encoding="utf-8") as f:
                 return f.read()
-        return """# Prompt Template\nRepository: {repo}\nClass: {class_name}.{method_name}() (Line {line_number})\nTemplate: {template}\nAvailable Hooks:\n{available_rule_hooks}\nContext:\n```{language}\n{code_context}\n```\nOutput a JSON array of {param_count} hook objects.\n"""
+        return """# Prompt Template\nRepository: {repo}\nTemplate: {template}\nAvailable Hooks:\n{available_rule_hooks}\n"""
+
+    @staticmethod
+    def estimate_tokens(text: str) -> int:
+        """
+        保守估算文本的 Token 数量。
+        针对英文代码与技术文档，按 ~3.5 字符/Token 估算，使用 len(text) // 3 + 1 作为安全上限。
+        """
+        return len(text) // 3 + 1
 
     def format_prompt(self, entry: LogEntry) -> str:
         """
-        根据 LogEntry 实例与扫描到的规则钩子目录动态填充 Markdown 提示词模板
-        重要：槽位数量必须严格以 template 中实际存在的 `<*>` 占位符数量为准！
+        根据单个 LogEntry 实例与扫描到的规则钩子目录动态填充单条模式 Markdown 提示词模板
         """
         lang = "java" if entry.file_path.endswith(".java") else ("go" if entry.file_path.endswith(".go") else "text")
         slot_count = entry.template.count("<*>")
@@ -152,6 +163,48 @@ class LLMParamSynthesizer:
             prompt = prompt.replace(placeholder, value)
         return prompt
 
+    def format_batch_prompt(self, entries: List[LogEntry]) -> Tuple[str, int]:
+        """
+        将一批待分析的 LogEntry 格式化为批量数组模式的提示词。
+        返回: (prompt_text, estimated_token_count)
+        """
+        item_blocks = []
+        for i, e in enumerate(entries, 1):
+            lang = "java" if e.file_path.endswith(".java") else ("go" if e.file_path.endswith(".go") else "text")
+            slot_count = e.template.count("<*>")
+            block = (
+                f"### Item #{i} [ID: {e.log_id}]\n"
+                f"- **Template**: `{e.template}`\n"
+                f"- **Required Slot Count**: {slot_count}\n"
+                f"- **Location**: `{e.class_name}.{e.method_name}()` (Line {e.line_number})\n"
+                f"- **Log Level**: {e.log_level}\n"
+                f"- **Parameters**: {json.dumps(e.parameters, ensure_ascii=False)}\n"
+                f"- **Context**:\n```{lang}\n{e.code_context or '// No code context'}\n```"
+            )
+            item_blocks.append(block)
+
+        items_section = "\n\n".join(item_blocks)
+        repo = entries[0].repo if entries else "unknown"
+
+        prompt = self.batch_prompt_template
+        replacements = {
+            "{repo}": repo,
+            "{item_count}": str(len(entries)),
+            "{available_rule_hooks}": self.rule_manager.render_prompt_catalog(),
+            "{batch_items_section}": items_section,
+            "{sample_item_id_1}": entries[0].log_id if len(entries) > 0 else "item_1",
+            "{sample_item_id_2}": entries[1].log_id if len(entries) > 1 else "item_2",
+        }
+        for k, v in replacements.items():
+            prompt = prompt.replace(k, v)
+
+        token_est = self.estimate_tokens(prompt)
+        return prompt, token_est
+
+    # -------------------------------------------------------------
+    # 模式 A: 单个模板逐条处理 (Single Mode, 默认)
+    # -------------------------------------------------------------
+
     def get_or_create_hooks(
         self,
         entry: LogEntry,
@@ -159,7 +212,7 @@ class LLMParamSynthesizer:
         record_prompt: bool = True
     ) -> List[SlotHook]:
         """
-        核心主线逻辑：
+        单个模板主线逻辑：
         1. 检查 SQLite 中该条目是否已有持久化函数钩子；
         2. 若有：直接从数据库反序列化钩子实例返回（零大模型开销）；
         3. 若无：请求大模型分析并生成钩子定义 (hook_id 或 code)，持久化存入数据库；
@@ -176,7 +229,6 @@ class LLMParamSynthesizer:
 
         if cached_data and len(cached_data) >= slot_count:
             try:
-                # 若缓存数量大于当前所需槽位（如早期多存了 Throwable），安全截取前 slot_count 个
                 matched_data = cached_data[:slot_count]
                 hooks = [SlotHook.from_dict(d, rule_manager=self.rule_manager) for d in matched_data]
                 display_types = [h.hook_id if h.hook_type == "hook_id" else "custom_code" for h in hooks]
@@ -185,7 +237,7 @@ class LLMParamSynthesizer:
             except Exception as e:
                 print(f"  [!] 解析持久化钩子异常: {e}，将重新交由大模型分析并提供完整证据。")
 
-        # 2. 检查大模型开关与配置，若未满足直接抛出精确报错，严禁模糊归因
+        # 2. 检查大模型开关与配置
         if not use_llm:
             raise RuntimeError(
                 f"\n{'=' * 65}\n"
@@ -193,8 +245,7 @@ class LLMParamSynthesizer:
                 f"{'=' * 65}\n"
                 f"【模板内容】: {entry.template}\n"
                 f"【所在代码】: {entry.class_name}.{entry.method_name}() (Line {entry.line_number})\n"
-                f"【直接原因】: 该模板在 SQLite 知识库中尚无持久化钩子，但当前命令行传入了 --no_llm (或未启用大模型)。\n"
-                f"根据最新架构规范，已彻底禁用虚假硬编码规则推断。\n"
+                f"【直接原因】: 该模板在 SQLite 知识库中尚无持久化钩子，但当前命令行传入了 --no_llm。\n"
                 f"【解决办法】: 请移除 --no_llm 参数，系统将自动调用大模型学习一次并永久缓存。\n"
                 f"{'=' * 65}\n"
             )
@@ -205,7 +256,6 @@ class LLMParamSynthesizer:
                 f"❌ 大模型配置缺失: 无法连接大模型进行学习\n"
                 f"{'=' * 65}\n"
                 f"【直接原因】: .env 文件中 API_KEY、END_POINT 或 MODEL 未正确配置。\n"
-                f"当前读取结果: END_POINT={self.end_point or '空'}, MODEL={self.model or '空'}, API_KEY={'已配置' if self.api_key else '空'}\n"
                 f"【解决办法】: 请检查根目录下的 .env 文件以保证大模型 API 可正常通信。\n"
                 f"{'=' * 65}\n"
             )
@@ -220,7 +270,6 @@ class LLMParamSynthesizer:
                 max_retries=self.max_retries
             )
 
-            # 持久化存储到 SQLite 数据库！
             self.db.save_slot_hooks(
                 log_id=entry.log_id,
                 template=entry.template,
@@ -246,7 +295,6 @@ class LLMParamSynthesizer:
             return llm_hooks
 
         except Exception as e:
-            # 记录失败审计
             if record_prompt:
                 self.recorded_prompts.append({
                     "log_id": entry.log_id,
@@ -260,8 +308,347 @@ class LLMParamSynthesizer:
                     "llm_success": False,
                     "error": str(e)
                 })
-            # 绝不吞掉异常，向上原样抛出携带现场证据的错误！
             raise
+
+    # -------------------------------------------------------------
+    # 模式 B: 批量合并请求模式 (Batch Mode, Tokens 上限 64k)
+    # -------------------------------------------------------------
+
+    def get_or_create_hooks_batch(
+        self,
+        entries: List[LogEntry],
+        use_llm: bool = True,
+        record_prompt: bool = True,
+        max_tokens_limit: int = 64000
+    ) -> Dict[str, List[SlotHook]]:
+        """
+        批量合并请求逻辑：
+        1. 优先从 SQLite 缓存中检索所有已有的持久化钩子（0 API 开销）；
+        2. 将未命中的模板收集为 pending_entries 队列；
+        3. 按不超过 max_tokens_limit (默认 64k tokens) 动态分块打包合并为数组 Prompt；
+        4. 单次请求大模型获取整个批次的全部槽位规范，大幅降低多轮 HTTP 请求网络开销；
+        5. 若某个批次异常且重试耗尽，自动降级为单条逐个请求，确保流水线坚不可摧。
+        返回: {log_id: List[SlotHook]}
+        """
+        results: Dict[str, List[SlotHook]] = {}
+        pending_entries: List[LogEntry] = []
+
+        # 1. 过滤已满足项与静态项
+        for e in entries:
+            slot_count = e.template.count("<*>")
+            if slot_count <= 0:
+                results[e.log_id] = []
+                continue
+
+            # 查库
+            cached_data = self.db.get_slot_hooks(e.log_id)
+            if not cached_data:
+                cached_data = self.db.get_slot_hooks_by_template(e.template)
+
+            if cached_data and len(cached_data) >= slot_count:
+                try:
+                    matched = cached_data[:slot_count]
+                    hooks = [SlotHook.from_dict(d, rule_manager=self.rule_manager) for d in matched]
+                    results[e.log_id] = hooks
+                    display_types = [h.hook_id if h.hook_type == "hook_id" else "custom_code" for h in hooks]
+                    print(f"  [⚡ 命中持久化钩子缓存] {e.template} -> {display_types} (0 API 开销)")
+                    continue
+                except Exception:
+                    pass
+
+            pending_entries.append(e)
+
+        if not pending_entries:
+            print(f"[+] 批量检查完成: 全量 {len(entries)} 个模板均已命中持久化缓存，跳过大模型请求。")
+            return results
+
+        print(f"[*] 批量分析需求: 共 {len(entries)} 个模板中，发现 {len(pending_entries)} 个新模板需大模型分析 (其余 {len(entries) - len(pending_entries)} 个已命中缓存)")
+
+        # 2. 检查大模型开关
+        if not use_llm:
+            missing_tmpls = "\n".join([f"  • {e.template}" for e in pending_entries[:5]])
+            raise RuntimeError(
+                f"\n{'=' * 65}\n"
+                f"❌ 运行模式冲突: 存在 {len(pending_entries)} 个未收录模板，但已显式指定 --no_llm 离线模式\n"
+                f"未收录示例:\n{missing_tmpls}\n"
+                f"【解决办法】: 请移除 --no_llm 参数启动大模型自动批量分析入库！\n"
+                f"{'=' * 65}\n"
+            )
+
+        if not self.is_configured:
+            raise RuntimeError("大模型配置缺失，请在 .env 中配置 API_KEY/END_POINT/MODEL。")
+
+        # 3. 按 max_tokens_limit 动态分块打包 (Dynamic Packing)
+        chunks: List[List[LogEntry]] = []
+        current_chunk: List[LogEntry] = []
+
+        for e in pending_entries:
+            test_chunk = current_chunk + [e]
+            _, est_tokens = self.format_batch_prompt(test_chunk)
+            if est_tokens > max_tokens_limit and len(current_chunk) > 0:
+                chunks.append(current_chunk)
+                current_chunk = [e]
+            else:
+                current_chunk = test_chunk
+        if current_chunk:
+            chunks.append(current_chunk)
+
+        print(f"[*] 动态 Token 打包完成: 待处理 {len(pending_entries)} 个模板已划分为 {len(chunks)} 个请求批次 (Token 上限: {max_tokens_limit:,})")
+
+        # 4. 逐个批次发送合并请求并入库
+        for chunk_idx, chunk in enumerate(chunks, 1):
+            prompt_text, est_tokens = self.format_batch_prompt(chunk)
+            print(f"\n[🚀 批次 {chunk_idx}/{len(chunks)}] 正在请求大模型: 包含 {len(chunk)} 个模板，预估 Prompt Token: {est_tokens:,} ...")
+
+            try:
+                batch_hooks_map = self._call_llm_for_hooks_batch(
+                    chunk=chunk,
+                    prompt_text=prompt_text,
+                    max_retries=self.max_retries
+                )
+
+                # 持久化存储入库
+                for entry in chunk:
+                    if entry.log_id in batch_hooks_map:
+                        hooks = batch_hooks_map[entry.log_id]
+                        self.db.save_slot_hooks(
+                            log_id=entry.log_id,
+                            template=entry.template,
+                            hooks=[h.to_dict() for h in hooks]
+                        )
+                        results[entry.log_id] = hooks
+                        display_types = [h.hook_id if h.hook_type == "hook_id" else "custom_code" for h in hooks]
+                        print(f"  [🧠 批量入库] {entry.template} -> {display_types}")
+
+                if record_prompt:
+                    self.recorded_prompts.append({
+                        "log_id": f"batch_{chunk_idx}_{len(chunk)}_items",
+                        "class_name": "BatchMode",
+                        "method_name": f"analyze_{len(chunk)}_items",
+                        "line_number": chunk_idx,
+                        "template": f"Batch of {len(chunk)} templates",
+                        "param_count": sum(e.template.count("<*>") for e in chunk),
+                        "prompt_text": prompt_text,
+                        "llm_used": True,
+                        "llm_success": True,
+                        "hooks": {e.log_id: [h.to_dict() for h in batch_hooks_map.get(e.log_id, [])] for e in chunk}
+                    })
+
+            except Exception as batch_err:
+                print(f"[!] 批次 #{chunk_idx} 批量解析失败: {batch_err}，自动降级为单条逐个请求保全...")
+                for e in chunk:
+                    try:
+                        hooks = self.get_or_create_hooks(e, use_llm=True, record_prompt=record_prompt)
+                        results[e.log_id] = hooks
+                    except Exception as single_err:
+                        raise LLMSynthesisError(
+                            template=e.template,
+                            reason=f"批量降级为单条处理仍失败: {single_err}",
+                            raw_prompt=prompt_text,
+                            cause=single_err
+                        )
+
+        return results
+
+    def _call_llm_for_hooks_batch(
+        self,
+        chunk: List[LogEntry],
+        prompt_text: str,
+        max_retries: int = 3
+    ) -> Dict[str, List[SlotHook]]:
+        """
+        向大模型发送批量模板数组请求，并解析校验每个模板的 hooks
+        返回: {entry.log_id: List[SlotHook]}
+        """
+        url = f"{self.end_point.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json"
+        }
+
+        expected_items_count = len(chunk)
+        chunk_map = {e.log_id: e for e in chunk}
+
+        last_error_reason = ""
+        last_raw_response = ""
+        last_http_status = None
+        last_cause = None
+
+        for attempt in range(1, max_retries + 1):
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an expert system logging analyst and code generator. "
+                        "Analyze the provided batch of logging statements. "
+                        "Output ONLY a raw JSON array of objects, one for each input item, matching the output specification."
+                    )
+                },
+                {"role": "user", "content": prompt_text}
+            ]
+
+            if attempt > 1 and last_error_reason:
+                messages.append({
+                    "role": "assistant",
+                    "content": last_raw_response[:600] if last_raw_response else "[]"
+                })
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"Your previous batch response failed with: {last_error_reason}. "
+                        f"Please re-generate strictly as a valid JSON array of {expected_items_count} item objects. "
+                        f"Ensure each item has 'item_id' and 'hooks' array with correct slot count."
+                    )
+                })
+
+            payload = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": 0.2 if attempt == 1 else min(0.6, 0.2 + 0.15 * (attempt - 1)),
+                "max_tokens": 4096
+            }
+            # 对 DeepSeek 系列模型（以及兼容 OpenAI 协议的模型），添加 response_format 确保输出合法的 JSON 对象
+            if "deepseek" in self.model.lower() or "deepseek" in self.end_point.lower():
+                payload["response_format"] = {"type": "json_object"}
+
+            try:
+                # 1. 发送网络请求
+                try:
+                    resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
+                except requests.exceptions.RequestException as re_err:
+                    last_error_reason = f"网络请求失败或超时: {re_err}"
+                    last_cause = re_err
+                    if attempt < max_retries:
+                        print(f"  [⚠️ 批次请求网络异常: {re_err}，第 {attempt}/{max_retries} 次重试...]")
+                        time.sleep(1.5 * attempt)
+                        continue
+                    break
+
+                last_http_status = resp.status_code
+                if resp.status_code != 200:
+                    last_error_reason = f"大模型 API 返回异常状态码 HTTP {resp.status_code}"
+                    last_raw_response = resp.text
+                    if attempt < max_retries:
+                        print(f"  [⚠️ 批次 API 返回 HTTP {resp.status_code}，第 {attempt}/{max_retries} 次重试...]")
+                        time.sleep(2.0 * attempt)
+                        continue
+                    break
+
+                # 2. 提取响应内容
+                try:
+                    data = resp.json()
+                    choice = data["choices"][0]["message"]
+                    content = choice.get("content") or ""
+                    if not content.strip() and "reasoning_content" in choice:
+                        content = choice["reasoning_content"]
+                    content = content.strip()
+                except Exception as json_err:
+                    last_error_reason = f"响应不符合 OpenAI 协议: {json_err}"
+                    last_raw_response = resp.text
+                    last_cause = json_err
+                    if attempt < max_retries:
+                        time.sleep(1.0)
+                        continue
+                    break
+
+                last_raw_response = content
+                if not content:
+                    last_error_reason = "大模型返回内容为空"
+                    if attempt < max_retries:
+                        time.sleep(1.0)
+                        continue
+                    break
+
+                # 3. 容错解析外层 JSON 列表
+                parsed_list = self._extract_json_array(content)
+                if parsed_list is None:
+                    last_error_reason = "无法从大模型返回内容中解析出外层 JSON 数组"
+                    if attempt < max_retries:
+                        print(f"  [⚠️ 批次返回无法解析为 JSON，第 {attempt}/{max_retries} 次重试...]")
+                        time.sleep(1.0)
+                        continue
+                    break
+
+                # 4. 逐个解析每个模板项
+                batch_results: Dict[str, List[SlotHook]] = {}
+                parse_failed = False
+
+                for item_idx, raw_item in enumerate(parsed_list):
+                    target_entry: Optional[LogEntry] = None
+
+                    if isinstance(raw_item, dict):
+                        item_id = raw_item.get("item_id") or raw_item.get("id") or raw_item.get("log_id")
+                        if item_id and item_id in chunk_map:
+                            target_entry = chunk_map[item_id]
+
+                    if target_entry is None and item_idx < len(chunk):
+                        # 降级按数组对应下标对齐
+                        target_entry = chunk[item_idx]
+
+                    if target_entry is None:
+                        continue
+
+                    req_slot_count = target_entry.template.count("<*>")
+                    raw_hooks = []
+                    if isinstance(raw_item, dict):
+                        raw_hooks = raw_item.get("hooks") or raw_item.get("slots") or raw_item.get("slot_hooks") or []
+                    elif isinstance(raw_item, list):
+                        raw_hooks = raw_item
+
+                    if len(raw_hooks) > req_slot_count:
+                        raw_hooks = raw_hooks[:req_slot_count]
+                    elif len(raw_hooks) < req_slot_count:
+                        last_error_reason = f"Item {target_entry.log_id} 槽位数量不足 ({len(raw_hooks)} < {req_slot_count})"
+                        parse_failed = True
+                        break
+
+                    entry_hooks = []
+                    for s_idx, h_spec in enumerate(raw_hooks):
+                        hook = self._parse_single_hook_spec(s_idx, h_spec)
+                        if hook is None:
+                            last_error_reason = f"Item {target_entry.log_id} 槽位 #{s_idx} 无法识别规格: {h_spec}"
+                            parse_failed = True
+                            break
+                        hook.generate()  # 试运行
+                        entry_hooks.append(hook)
+
+                    if parse_failed:
+                        break
+
+                    batch_results[target_entry.log_id] = entry_hooks
+
+                if parse_failed:
+                    if attempt < max_retries:
+                        time.sleep(1.0)
+                        continue
+                    break
+
+                # 检查是否全部解析完成
+                if len(batch_results) == expected_items_count:
+                    return batch_results
+                else:
+                    last_error_reason = f"返回条目数与批次需求不一致 ({len(batch_results)} != {expected_items_count})"
+                    if attempt < max_retries:
+                        time.sleep(1.0)
+                        continue
+                    break
+
+            except Exception as e:
+                last_error_reason = f"未捕获的批次处理异常: {e}"
+                last_cause = e
+                if attempt < max_retries:
+                    time.sleep(1.0)
+                    continue
+                break
+
+        raise LLMSynthesisError(
+            template=f"Batch of {len(chunk)} items",
+            reason=f"批量合并请求在重试 {max_retries} 次后失败: {last_error_reason}",
+            http_status=last_http_status,
+            raw_response=last_raw_response,
+            raw_prompt=prompt_text,
+            cause=last_cause
+        )
 
     def synthesize_parameters(
         self,
@@ -289,7 +676,7 @@ class LLMParamSynthesizer:
         max_retries: int = 3
     ) -> List[SlotHook]:
         """
-        向大模型请求生成槽位函数钩子规范 (支持 hook_id 与 code 双轨)
+        单条模式下向大模型请求生成槽位函数钩子规范 (支持 hook_id 与 code 双轨)
         遇到网络波动、格式错误或解析异常时自动重试，重试耗尽后抛出携带全量证据的 LLMSynthesisError。
         """
         url = f"{self.end_point.rstrip('/')}/chat/completions"
@@ -318,7 +705,6 @@ class LLMParamSynthesizer:
                 {"role": "user", "content": prompt_text}
             ]
 
-            # 若为重试且先前因格式问题失败，追加一条纠错提示
             if attempt > 1 and last_error_reason:
                 messages.append({
                     "role": "assistant",
@@ -339,6 +725,9 @@ class LLMParamSynthesizer:
                 "temperature": 0.2 if attempt == 1 else min(0.6, 0.2 + 0.15 * (attempt - 1)),
                 "max_tokens": 2048
             }
+            # 对 DeepSeek 系列模型（以及兼容 OpenAI 协议的模型），添加 response_format 确保输出合法的 JSON 对象
+            if "deepseek" in self.model.lower() or "deepseek" in self.end_point.lower():
+                payload["response_format"] = {"type": "json_object"}
 
             try:
                 # 1. 网络请求与超时处理
@@ -437,7 +826,6 @@ class LLMParamSynthesizer:
                     break
 
                 if len(hooks) == expected_count:
-                    # 成功获取并通过验证！
                     return hooks
 
             except Exception as e:
@@ -490,7 +878,7 @@ class LLMParamSynthesizer:
                     return SlotHook(slot_index, "hook_id", hook_id=ht, rule_manager=self.rule_manager)
                 params = item.get("params", {})
                 if "choices" in params:
-                    code_snippet = f"import random\ndef generate() -> str:\n    return str(random.choice({params['choices']!r}))"
+                    code_snippet = f"import random\\ndef generate() -> str:\\n    return str(random.choice({params['choices']!r}))"
                     return SlotHook(slot_index, "code", code=code_snippet, rule_manager=self.rule_manager)
 
         elif isinstance(item, str):
@@ -502,7 +890,7 @@ class LLMParamSynthesizer:
             elif "def generate" in s:
                 return SlotHook(slot_index, "code", code=s, rule_manager=self.rule_manager)
             else:
-                code_snippet = f"def generate() -> str:\n    return {s!r}"
+                code_snippet = f"def generate() -> str:\\n    return {s!r}"
                 return SlotHook(slot_index, "code", code=code_snippet, rule_manager=self.rule_manager)
 
         return None
@@ -510,18 +898,16 @@ class LLMParamSynthesizer:
     @classmethod
     def _extract_json_array(cls, content: str) -> Optional[List[Any]]:
         """
-        从字符串中高容错提取合法的 JSON 列表：
+        从字符串中高容错提取合法的 JSON 列表或从 JSON 对象中解包列表：
         1. 剥离 <think> 思考链标签 (避免思考链中的括号干扰)
-        2. 提取 ```json 代码块
-        3. 提取最外层 [ ... ]
-        4. 尝试 strict=False 的非严格模式（支持字符串内非转义换行/制表符）
-        5. 修复末尾多余逗号 (trailing commas)
-        6. 降级尝试 ast.literal_eval 解析 Python 格式列表/字典
+        2. 提取并解析完整 JSON (支持 response_format 为 json_object 时返回的对象结构)
+        3. 提取 ```json 代码块
+        4. 截取最外层 { ... } 与 [ ... ] 进行多重容错解析
+        5. 支持 strict=False、尾随逗号自愈与 ast.literal_eval 降级
         """
         if not content:
             return None
 
-        # 1. 过滤掉可能存在的深度思考标签
         cleaned = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
         if not cleaned:
             cleaned = content.strip()
@@ -531,14 +917,22 @@ class LLMParamSynthesizer:
         if res is not None:
             return res
 
-        # 2. 匹配 Markdown ```json [ ... ] ``` 代码块
-        code_blocks = re.findall(r'```(?:json)?\s*(\[.*?\])\s*```', cleaned, re.DOTALL)
+        # 匹配 Markdown ```json [ ... ] 或 { ... } ``` 代码块
+        code_blocks = re.findall(r'```(?:json)?\s*([\[\{].*?[\]\}])\s*```', cleaned, re.DOTALL)
         for block in code_blocks:
             res = cls._try_parse_json(block)
             if res is not None:
                 return res
 
-        # 3. 截取最外层 '[' 与 ']'
+        # 截取最外层 '{' 与 '}' (适配 response_format 为 json_object 时返回的对象包裹结构)
+        start_brace = cleaned.find('{')
+        end_brace = cleaned.rfind('}')
+        if start_brace != -1 and end_brace > start_brace:
+            res = cls._try_parse_json(cleaned[start_brace:end_brace + 1])
+            if res is not None:
+                return res
+
+        # 截取最外层 '[' 与 ']'
         start_idx = cleaned.find('[')
         end_idx = cleaned.rfind(']')
         if start_idx != -1 and end_idx > start_idx:
@@ -551,16 +945,30 @@ class LLMParamSynthesizer:
 
     @classmethod
     def _try_parse_json(cls, text: str) -> Optional[List[Any]]:
-        """辅助方法：多重容错尝试解析 JSON 列表"""
+        """辅助方法：多重容错尝试解析 JSON 列表，若为 JSON 对象则自动解包内部列表"""
         text = text.strip()
         if not text:
+            return None
+
+        def extract_list(obj: Any) -> Optional[List[Any]]:
+            if isinstance(obj, list):
+                return obj
+            if isinstance(obj, dict):
+                # 检查常用列表包装键名 (适配 response_format: {"type": "json_object"})
+                for k in ["hooks", "items", "templates", "slots", "data", "result", "results", "batch"]:
+                    if k in obj and isinstance(obj[k], list):
+                        return obj[k]
+                for v in obj.values():
+                    if isinstance(v, list):
+                        return v
             return None
 
         # 尝试 1: strict=False 直接解析 (允许包含 raw newlines)
         try:
             parsed = json.loads(text, strict=False)
-            if isinstance(parsed, list):
-                return parsed
+            res = extract_list(parsed)
+            if res is not None:
+                return res
         except Exception:
             pass
 
@@ -568,16 +976,18 @@ class LLMParamSynthesizer:
         try:
             no_trailing = re.sub(r',\s*([\]\}])', r'\1', text)
             parsed = json.loads(no_trailing, strict=False)
-            if isinstance(parsed, list):
-                return parsed
+            res = extract_list(parsed)
+            if res is not None:
+                return res
         except Exception:
             pass
 
         # 尝试 3: ast.literal_eval (兼容单引号、Python 风格字典列表)
         try:
             parsed = ast.literal_eval(text)
-            if isinstance(parsed, list):
-                return parsed
+            res = extract_list(parsed)
+            if res is not None:
+                return res
         except Exception:
             pass
 

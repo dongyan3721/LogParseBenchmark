@@ -8,12 +8,19 @@
 各模板生成的日志行数满足离散高斯正态分布（均值在 n_generated / n_templates 附近，部分模板偏多，部分偏少，总和严格等于 n_generated）。
 优先复用已持久化的槽位函数钩子；若模板槽位缺失钩子则调用大模型分析并写入数据库，实现知识积累。
 
+支持单条与批量双模式：
+- single: 单个模板逐条请求大模型 (默认)
+- batch:  将未收录模板合并为单次批量数组请求给到大模型，总 Token 上限 64k，大幅减少网络与请求开销
+
 用法示例：
-    # 随机抽取 8 个模板，按正态分布生成 40 行日志并执行 Drain 评测 (默认开启大模型)
+    # 随机抽取 8 个模板，按正态分布生成 40 行日志并执行 Drain 评测 (默认: single 模式)
     /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 8 --n_generated 40 --eval
 
+    # 启用 64k Token 批量合并请求模式 (--mode batch 或 --batch)
+    /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 15 --n_generated 60 --batch --eval
+
     # 开启 Prompt 详细留档
-    /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 10 --n_generated 100 --show-prompt --eval
+    /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 10 --n_generated 100 --batch --show-prompt --eval
 
     # 纯离线模式 (仅复用已入库钩子)
     /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --n_templates 8 --n_generated 40 --no_llm --eval
@@ -40,6 +47,11 @@ def main():
     parser.add_argument("--n_templates", type=int, required=True, help="随机从知识库中筛选的模板条数 (必填)")
     parser.add_argument("--n_generated", type=int, required=True, help="准备生成的总日志行数 (必填，按正态分布分配给各模板)")
 
+    # 批量与单个模式控制 (默认单个)
+    parser.add_argument("--mode", type=str, default="single", choices=["single", "batch"], help="大模型生成模式: single (默认，逐条处理) 或 batch (批量合并，上限 64k tokens)")
+    parser.add_argument("--batch", dest="mode", action="store_const", const="batch", help="快捷开关: 启用批量大模型请求模式 (等同于 --mode batch)")
+    parser.add_argument("--max_tokens", type=int, default=64000, help="批量模式下单个 Prompt 的 Token 上限 (默认: 64000)")
+
     # 可选参数
     parser.add_argument("--repo", type=str, default="zookeeper", help="目标系统代码仓库 (默认: zookeeper)")
     parser.add_argument("--use_llm", dest="use_llm", action="store_true", default=True, help="启用大模型分析并持久化入库 (默认开启)")
@@ -62,6 +74,7 @@ def main():
     print(f"[*] 抽样模板数    : {args.n_templates} 个 (必填入参: --n_templates)")
     print(f"[*] 拟生成总行数  : {args.n_generated} 行 (必填入参: --n_generated)")
     print(f"[*] 期望均值行数  : {args.n_generated / args.n_templates:.2f} 行/模板")
+    print(f"[*] 请求驱动模式  : {'批量合并模式 (--mode batch, Token上限: ' + str(args.max_tokens) + ')' if args.mode == 'batch' else '单个模板逐条请求 (--mode single, 默认)'}")
     print(f"[*] 来源仓库      : {args.repo}")
     print(f"[*] 大模型自动构建: {'已开启 (默认按需学习新模板入库)' if args.use_llm else '已禁用 (--no_llm 离线模式)'}")
     print(f"[*] Prompt 留档   : {'已开启 -> ' + prompt_run_dir if args.show_prompt else '未开启'}")
@@ -81,7 +94,9 @@ def main():
         repo=args.repo,
         use_llm=args.use_llm,
         show_prompt=args.show_prompt,
-        prompt_dir=prompt_run_dir
+        prompt_dir=prompt_run_dir,
+        mode=args.mode,
+        max_tokens_limit=args.max_tokens
     )
 
     # 3. 导出符合 LogHub 标准的交付物
