@@ -1,8 +1,14 @@
 """
-LogParseBenchmark 统一端到端流水线运行入口
-支持一键完成：“用户意图检索 -> LLM/规则参数合成 -> 金标对齐生成 -> 导出 LogHub 标准数据集 -> Drain 标杆评测”全闭环。
+意图驱动日志基准生成流水线 (Intent-Driven Log Benchmark Pipeline)
+根据用户输入的自然语言场景意图（如“分布式选举与会话管理”），在知识库中进行 FTS5 全文与语义检索，
+进行生产工作负载比例抽样（70% 稳态 / 15% 告警 / 15% 异常），并通过持久化函数钩子/大模型生成金标数据集并执行评测。
 
-支持 --show-prompt 参数，将运行过程中产生的所有 Prompt 自动留档保存至 prompt/run-{timestamp}/ 目录。
+用法示例：
+    # 基础意图检索生成 50 条日志并执行 Drain 评测
+    /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "分布式选举与会话管理" --count 50 --eval
+
+    # 启用大模型进行全新模板分析并开启 Prompt 留档
+    /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "ZNode权限与配额管理" --count 30 --use_llm --show-prompt --eval
 """
 
 import os
@@ -19,11 +25,11 @@ from src.evaluator.runner import EvaluationRunner
 
 
 def main():
-    parser = argparse.ArgumentParser(description="LogParseBenchmark 全自动日志解析金标体系构建与评测流水线")
+    parser = argparse.ArgumentParser(description="LogParseBenchmark: 意图语义检索驱动的日志金标生成流水线")
     parser.add_argument("--query", type=str, default="分布式选举与会话管理", help="自然语言场景意图检索词")
+    parser.add_argument("--count", type=int, default=50, help="生成日志条目数 (默认: 50)")
     parser.add_argument("--repo", type=str, default="zookeeper", help="目标系统代码仓库 (默认: zookeeper)")
-    parser.add_argument("--count", type=int, default=50, help="生成的基准日志条目数 (默认: 50)")
-    parser.add_argument("--use_llm", action="store_true", help="是否启用 .env 中的 DeepSeek 大模型进行上下文语义参数合成")
+    parser.add_argument("--use_llm", action="store_true", help="是否在槽位钩子缺失时启用 .env 中的 DeepSeek 大模型进行分析入库")
     parser.add_argument("--show-prompt", dest="show_prompt", action="store_true", help="是否将本次运行产生的所有 Prompt 保存为文件留档")
     parser.add_argument("--eval", action="store_true", help="是否在生成基准后立即启动 Drain 解析器进行精度评测")
     parser.add_argument("--dataset_name", type=str, default="", help="导出数据集文件名前缀 (默认自动生成)")
@@ -33,21 +39,22 @@ def main():
     t_start = time.time()
     run_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    prompt_run_dir = os.path.join("prompt", f"run-{run_ts}") if args.show_prompt else None
+    prompt_run_dir = os.path.join("prompt", f"run-intent-{run_ts}") if args.show_prompt else None
 
     print("=" * 65)
-    print("      🚀 LogParseBenchmark: 全自动代码驱动日志金标生成系统     ")
+    print("      🚀 LogParseBenchmark: 意图驱动日志基准生成流水线     ")
     print("=" * 65)
+    print(f"[*] 运行模式      : 意图语义检索驱动 (Intent Retrieval)")
     print(f"[*] 场景意图      : {args.query}")
     print(f"[*] 来源仓库      : {args.repo}")
     print(f"[*] 目标生成行数  : {args.count}")
-    print(f"[*] 大模型语义合成: {'已启用 (DeepSeek)' if args.use_llm else '规则与启发式仿真模式'}")
+    print(f"[*] 大模型自动构建: {'已启用 (仅在槽位缺失钩子时分析入库)' if args.use_llm else '已禁用 (纯规则启发式)'}")
     print(f"[*] Prompt 留档   : {'已开启 -> ' + prompt_run_dir if args.show_prompt else '未开启'}")
     print("-" * 65)
 
     # 1. 确定数据集命名
     if not args.dataset_name:
-        dataset_name = f"{args.repo}_benchmark_{run_ts}"
+        dataset_name = f"{args.repo}_intent_{run_ts}"
     else:
         dataset_name = args.dataset_name
 
@@ -79,7 +86,7 @@ def main():
 
     t_cost = time.time() - t_start
     print("-" * 65)
-    print(f"[✔] 全流程闭环执行完毕！总耗时: {t_cost:.2f} 秒")
+    print(f"[✔] 意图驱动流水线执行完毕！总耗时: {t_cost:.2f} 秒")
     print(f"[✔] 交付文件清单:")
     print(f"    • 标准金标 CSV : {export_files['csv_path']}")
     print(f"    • 原始日志 Log : {export_files['log_path']}")

@@ -231,6 +231,22 @@ class KnowledgeBaseDB:
             rows = cursor.fetchall()
             return [self._row_to_entry(r) for r in rows]
 
+    def sample_random_entries(self, n_templates: int, repo: Optional[str] = None) -> List[LogEntry]:
+        """随机筛选 n_templates 个不重复的日志模板条目"""
+        sql = "SELECT * FROM log_entries"
+        params: List[Any] = []
+        if repo:
+            sql += " WHERE repo = ?"
+            params.append(repo)
+        sql += " GROUP BY template ORDER BY RANDOM() LIMIT ?"
+        params.append(n_templates)
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
+            return [self._row_to_entry(r) for r in rows]
+
     def get_stats(self) -> Dict[str, Any]:
         """获取知识库统计汇总数据"""
         with self._get_connection() as conn:
