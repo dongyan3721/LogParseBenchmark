@@ -1,6 +1,6 @@
 # LogParseBenchmark: 代码驱动的工业级日志解析金标生成系统
 
-**LogParseBenchmark** 是一个面向学术界与工业界的新一代日志解析（Log Parsing）基准数据集自动化生成系统。系统突破了传统人工标注数据量小、缺乏源代码真实语义支持、跨系统长尾分布失真的局限，通过 **“多语言源码语法挖掘 + 函数级上下文构建 + 知识库全文/语义检索 + 规则钩子与大模型双轨合成 + 持久化缓存自增益 + 离散高斯正态分布长尾仿真 + 100% 数学自洽校验”**，实现了高保真、零漂移的 LogHub 规范金标数据集端到端生成，并在经典日志解析标杆 **Drain** 上实现了闭环精度评测。
+**LogParseBenchmark** 是一个面向学术界与工业界的新一代日志解析（Log Parsing）基准数据集自动化生成系统。系统突破了传统人工标注数据量小、缺乏源代码真实语义支持、跨系统长尾分布失真的局限，通过 **“多语言源码语法挖掘 + 函数级上下文构建 + 知识库全文/语义检索 + 规则钩子与大模型双轨合成 + 持久化缓存自增益 + 离散高斯正态分布长尾仿真 + 100% 数学自洽校验 + 生产级 Alembic 版本迁移”**，实现了高保真、零漂移的 LogHub 规范金标数据集端到端生成，并在经典日志解析标杆 **Drain** 上实现了闭环精度评测。
 
 ---
 
@@ -13,8 +13,13 @@
   - [5.1 源码日志提取器扩展规范 (BaseLogExtractor)](#51-源码日志提取器扩展规范-baselogextractor)
   - [5.2 常用规则 Hook 配置规范 (rule_hooks)](#52-常用规则-hook-配置规范-rule_hooks)
   - [5.3 智能参数推断与 0 API 开销缓存跳过原理](#53-智能参数推断与-0-api-开销缓存跳过原理)
+  - [5.4 数据库版本化演进与 Alembic 迁移管理规范](#54-数据库版本化演进与-alembic-迁移管理规范)
 - [六、 全局配置规范 (config.yml 与 .env)](#六-全局配置规范-configyml-与-env)
 - [七、 快速开始与使用指南 (CLI Usage)](#七-快速开始与使用指南-cli-usage)
+  - [7.1 源代码日志挖掘与知识库构建](#71-源代码日志挖掘与知识库构建)
+  - [7.2 正态分布模板与行数长尾仿真流水线](#72-正态分布模板与行数长尾仿真流水线)
+  - [7.3 自然语言意图驱动生成流水线](#73-自然语言意图驱动生成流水线)
+  - [7.4 数据库版本管理与迁移 (Alembic CLI)](#74-数据库版本管理与迁移-alembic-cli)
 - [八、 交付物产出清单](#八-交付物产出清单)
 
 ---
@@ -107,7 +112,7 @@
 | **批次失败平滑单条降级兜底** | `LLMParamSynthesizer`<br>`get_or_create_hooks_batch` | 批次大模型请求若遇网络中断或格式异常，在自动重试耗尽后**无缝平滑降级为单条逐个请求**，确保基准生成流水线绝不崩溃。 |
 | **多级容错 JSON 自愈解析器** | `_extract_json_array`<br>`_try_parse_json` | 剥离 `<think>` 标签、提取 ```json 代码块、最外层括号切片、支持未转义换行 (`strict=False`)、外层键解包 (`hooks`, `items`, `slots`) 与 `ast.literal_eval` 降级。 |
 | **指数退避带上下文纠错重试** | `_call_llm_for_hooks`<br>`_call_llm_for_hooks_batch` | 请求失败时捕获异常原因，重试时将上轮错误反馈注入 Prompt，大模型能感知前一次失败原因从而精准自我纠错。 |
-| **数据库热迁移与双向溯源** | `KnowledgeBaseDB`<br>`_init_db` | 启动时探测表结构字段，自动 `ALTER TABLE` 补充 `repo` 字段并基于 `log_id` 自动从主表回填关联，保证历史持久化数据平滑升级。 |
+| **生产发布级数据库版本管理** | `Alembic` + `SQLAlchemy`<br>`KnowledgeBaseDB._init_db` | 引入工业级 Alembic 管理 SQLite 数据库生命周期。开启动态连接串绑定、SQLite 批量迁移与自动升级检查，消除表结构升级事故。 |
 | **分层配置隔离体系** | `config.yml`<br>`src/config.py` | 敏感凭据（API_KEY 等）严格留在 `.env`，所有超参（Token 限制、温度、超时、树深等）集中在 `config.yml`，支持点分语法查询。 |
 | **生产运维工作负载比例均衡** | `LogRetriever`<br>`_balance_workload` | 真实重现生产运维特征：70% 稳态正常 (INFO/DEBUG/TRACE)、15% 预警 (WARN)、15% 故障异常 (ERROR)，避免评测集被单一级别主导。 |
 
@@ -176,7 +181,7 @@ class PythonLogExtractor(BaseLogExtractor):
         #     line_number=line_no,
         #     log_level="INFO",
         #     logger_name="logging",
-        #     template="User <*> logged in from <*>",
+        #     template="User <*> logged in from <*> ",
         #     param_count=2,
         #     parameters=["user_id", "ip_addr"],
         #     code_context=func_code_snippet,
@@ -257,6 +262,24 @@ def generate() -> str:
    仅当该模板全库首次遭遇时，系统才会组织代码上下文发起大模型批量/单条请求，将推断出的规则规范连同所属开源项目（`repo`）原子写入 SQLite `slot_hooks` 表。
 4. **自增益累积效应**：
    随着基准生成的推进，知识库中持久化规则越来越多（目前已积累 379+ 个），全库命中率快速收敛至 100%，系统完全蜕变为**零网络延迟、零大模型成本的纯离线极速运行模式**（生成上万行日志仅需毫秒级）。
+
+---
+
+### 5.4 数据库版本化演进与 Alembic 迁移管理规范
+
+为了让系统达到生产发布级工程质量，项目引入了官方标准的数据库版本迁移框架 **Alembic**（基于 SQLAlchemy）。
+
+#### 1. 核心架构与动态集成
+- **单一可信配置源**：`alembic/env.py` 动态加载 `src/config.py` 中的 `storage.db_path`，自动桥接 `config.yml`，绝不硬编码 SQLite 连接串；
+- **SQLite 批处理迁移支持**：开启 `render_as_batch=True`，彻底解决 SQLite 原生不支持复杂 `ALTER TABLE`（如修改列类型、删除主键约束）的痛点，支持无损重构；
+- **启动自动升级检查**：在 `KnowledgeBaseDB._init_db()` 中无缝嵌入了 Alembic 编程式自动迁移生命周期，每次应用启动时自动检测并升级到 `head` 版本；
+- **全版本历史溯源**：在数据库内通过 `alembic_version` 表严格记录当前 Schema 版本号，杜绝多开发者协同与多环境部署时的表结构冲突。
+
+#### 2. 当前基线版本 (Baseline Migration)
+- 当前基线版本为 `e67b195d0912 (initial_schema)`，完整固化了：
+  - 核心主表 `log_entries` 及关系索引 (`idx_log_repo`, `idx_log_level`, `idx_log_params`)；
+  - 槽位持久化表 `slot_hooks`（含 `repo` 来源标识列与双向索引）；
+  - FTS5 全文检索引擎虚表 `log_entries_fts`。
 
 ---
 
@@ -351,6 +374,21 @@ evaluator:
 /opt/miniconda3/envs/torchdl/bin/python run_pipeline.py --query "ZNode权限与配额管理" --count 30 --batch --show-prompt --eval
 ```
 
+### 7.4 数据库版本管理与迁移 (Alembic CLI)
+```bash
+# 查看当前数据库所在的迁移版本
+/opt/miniconda3/envs/torchdl/bin/python -m alembic current
+
+# 查看数据库版本演变全量历史
+/opt/miniconda3/envs/torchdl/bin/python -m alembic history
+
+# 升级数据库至最新版本 (自动执行所有未执行的 upgrade 脚本)
+/opt/miniconda3/envs/torchdl/bin/python -m alembic upgrade head
+
+# 创建新的数据库迁移版本 (当修改表结构、增加字段或新建索引时)
+/opt/miniconda3/envs/torchdl/bin/python -m alembic revision -m "add_new_feature_table"
+```
+
 ---
 
 ## 八、 交付物产出清单
@@ -362,5 +400,5 @@ evaluator:
 | **`<dataset>_structured.csv`** | LogHub 标准结构化 CSV | 包含 `LineId`, `Date`, `Time`, `Level`, `Component`, `Content`, `EventId`, `EventTemplate`, `ParameterList`，可直接用于学术界主流解析器评测 |
 | **`<dataset>.log`** | 纯文本原始日志 | 贴合开源系统原生 Header 规范渲染的完整无标注原始输入日志行 |
 | **`<dataset>_detail.json`** | 细粒度 Span 实体 JSON | 记录每个日志变量在 Content 中的精确字符起止区间 `[start, end)`、变量真实值与绑定的 Hook 类型 |
-| **`data/knowledge_base.db`** | SQLite 关系数据库 | 持久化存储主表 `log_entries`、全文索引虚表 `log_entries_fts` 及项目级持久化槽位规则表 `slot_hooks` |
+| **`data/knowledge_base.db`** | SQLite 关系数据库 | 持久化存储主表 `log_entries`、全文索引虚表 `log_entries_fts` 及项目级持久化槽位规则表 `slot_hooks`，受 `Alembic` 版本控制 |
 | **`data/knowledge_base.jsonl`** | JSON Lines | 全库 29,982 条日志原型及其 5000 Token 代码上下文的离线备份导出 |

@@ -28,7 +28,23 @@ class KnowledgeBaseDB:
         return conn
 
     def _init_db(self):
-        """初始化数据表结构、全文索引虚表与槽位钩子持久化表"""
+        """初始化数据表结构，优先通过 Alembic 自动迁移至最新版本 (head)"""
+        root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        alembic_ini = os.path.join(root_dir, "alembic.ini")
+        if os.path.exists(alembic_ini):
+            try:
+                from alembic.config import Config
+                from alembic import command
+                alembic_cfg = Config(alembic_ini)
+                alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{os.path.abspath(self.db_path)}")
+                command.upgrade(alembic_cfg, "head")
+                return
+            except Exception as e:
+                pass
+        self._init_db_fallback()
+
+    def _init_db_fallback(self):
+        """底层原生 SQLite 表结构与动态热迁移回退保障"""
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
