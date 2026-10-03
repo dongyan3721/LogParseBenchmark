@@ -1,7 +1,9 @@
 """
 基准数据集构建引擎 (Benchmark Dataset Builder)
-串联知识库检索、参数合成与金标对齐全链路，
-支持根据用户意图构建符合工业界与学术界（LogHub）标准的数据集文件（CSV 与原始 Log 文件）。
+串联知识库检索、持久化函数钩子生成与金标对齐全链路。
+支持主线逻辑：
+1. 优先使用持久化在 SQLite 中的函数钩子直接批量生成 fake log 并交付；
+2. 遇到全新模板时，调用大模型分析并建立新钩子后持久化入库，实现自增益知识闭环。
 支持 --show-prompt 导出全量 Prompt 留档。
 """
 
@@ -27,7 +29,7 @@ class BenchmarkBuilder:
     ):
         self.db = KnowledgeBaseDB(db_path=db_path)
         self.retriever = LogRetriever(db=self.db)
-        self.synthesizer = LLMParamSynthesizer(env_path=env_path)
+        self.synthesizer = LLMParamSynthesizer(db=self.db, env_path=env_path)
         self.aligner = LogAligner()
 
     def build(
@@ -42,7 +44,6 @@ class BenchmarkBuilder:
     ) -> List[SyntheticLogRecord]:
         """
         根据自然语言意图检索条目并全自动合成对齐金标数据集。
-        若开启 show_prompt，会将合成环节的所有 prompt 写入指定目录。
         """
         print(f"[*] 正在为查询意图检索日志原型: '{query}' (目标数量: {count}, 仓库: {repo})...")
         
@@ -53,7 +54,9 @@ class BenchmarkBuilder:
             target_count=count,
             enable_workload_balance=enable_workload_balance
         )
-        print(f"[+] 检索完成，已获取 {len(entries)} 条候选日志模板，开始动态合成与对齐...")
+        print(f"[+] 检索完成，已获取 {len(entries)} 条候选日志模板，开始动态执行函数钩子对齐生成...")
+
+        initial_hooks_count = self.db.get_hook_stats().get("total_bound_hooks", 0)
 
         # 2. 逐条生成具体参数并装配为完整金标记录
         records: List[SyntheticLogRecord] = []
@@ -65,6 +68,10 @@ class BenchmarkBuilder:
             )
             record = self.aligner.assemble_record(line_id=i, entry=entry, params=params)
             records.append(record)
+
+        final_hooks_count = self.db.get_hook_stats().get("total_bound_hooks", 0)
+        newly_learned = final_hooks_count - initial_hooks_count
+        print(f"[+] 参数生成完毕: 知识库当前累计持有 {final_hooks_count} 个持久化槽位函数钩子 (本次新学习持久化: {newly_learned} 个)")
 
         # 3. 若开启 show_prompt，保存 prompt 留档
         if show_prompt and prompt_dir:

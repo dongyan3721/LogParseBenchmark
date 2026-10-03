@@ -1,6 +1,7 @@
 """
 知识库存储管理模块
 基于 SQLite 与 FTS5 全文索引实现 LogEntry 的持久化存储、批量写入与检索支持。
+新增：支持模板槽位持久化函数钩子 (slot_hooks) 的存储、检索与统计。
 """
 
 import sqlite3
@@ -12,12 +13,11 @@ from src.models import LogEntry
 
 class KnowledgeBaseDB:
     """
-    日志知识库 SQLite 存储引擎，支持关系型过滤与 FTS5 关键词全文搜索。
+    日志知识库 SQLite 存储引擎，支持关系型过滤、FTS5 关键词全文搜索以及槽位持久化生成钩子管理。
     """
 
     def __init__(self, db_path: str = "data/knowledge_base.db"):
         self.db_path = db_path
-        # 确保数据目录存在
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self._init_db()
 
@@ -28,7 +28,7 @@ class KnowledgeBaseDB:
         return conn
 
     def _init_db(self):
-        """初始化数据表结构与全文索引虚表"""
+        """初始化数据表结构、全文索引虚表与槽位钩子持久化表"""
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
@@ -53,12 +53,11 @@ class KnowledgeBaseDB:
             )
             """)
 
-            # 2. 常用过滤字段索引，保障大规模检索效率
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_log_repo ON log_entries(repo)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_log_level ON log_entries(log_level)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_log_params ON log_entries(param_count)")
 
-            # 3. SQLite FTS5 全文检索引擎虚表
+            # 2. SQLite FTS5 全文检索引擎虚表
             cursor.execute("""
             CREATE VIRTUAL TABLE IF NOT EXISTS log_entries_fts USING fts5(
                 log_id UNINDEXED,
@@ -70,12 +69,22 @@ class KnowledgeBaseDB:
             )
             """)
 
+            # 3. 槽位函数钩子持久化表：累积存储经过大模型分析或推断得到的槽位生成规则
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS slot_hooks (
+                log_id TEXT PRIMARY KEY,
+                template TEXT NOT NULL,
+                hooks_json TEXT NOT NULL,     -- 序列化的 List[SlotHook.to_dict()]
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_slot_hooks_template ON slot_hooks(template)")
+
             conn.commit()
 
     def insert_batch(self, entries: List[LogEntry]) -> int:
-        """
-        批量写入 LogEntry，若 log_id 冲突则忽略或更新，同时同步全文索引。
-        """
+        """批量写入 LogEntry 并同步全文索引"""
         if not entries:
             return 0
 
@@ -98,7 +107,6 @@ class KnowledgeBaseDB:
                     e.log_id, e.template, e.method_name, e.docstring, params_json
                 ))
 
-            # 插入主表
             cursor.executemany("""
             INSERT OR REPLACE INTO log_entries (
                 log_id, repo, file_path, class_name, method_name, line_number,
@@ -107,7 +115,6 @@ class KnowledgeBaseDB:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, main_records)
 
-            # 插入全文索引虚表（先删后插确保同步）
             log_ids = [(e.log_id,) for e in entries]
             cursor.executemany("DELETE FROM log_entries_fts WHERE log_id = ?", log_ids)
             cursor.executemany("""
@@ -118,11 +125,55 @@ class KnowledgeBaseDB:
             conn.commit()
             return len(entries)
 
+    # ----------------- 槽位函数钩子持久化与检索 -----------------
+
+    def save_slot_hooks(self, log_id: str, template: str, hooks: List[Dict[str, Any]]):
+        """持久化保存某个日志条目的槽位函数钩子定义"""
+        hooks_json = json.dumps(hooks, ensure_ascii=False)
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+            INSERT INTO slot_hooks (log_id, template, hooks_json, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(log_id) DO UPDATE SET
+                template = excluded.template,
+                hooks_json = excluded.hooks_json,
+                updated_at = CURRENT_TIMESTAMP
+            """, (log_id, template, hooks_json))
+            conn.commit()
+
+    def get_slot_hooks(self, log_id: str) -> Optional[List[Dict[str, Any]]]:
+        """按 log_id 获取已持久化的槽位函数钩子"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT hooks_json FROM slot_hooks WHERE log_id = ?", (log_id,))
+            row = cursor.fetchone()
+            if row and row["hooks_json"]:
+                return json.loads(row["hooks_json"])
+        return None
+
+    def get_slot_hooks_by_template(self, template: str) -> Optional[List[Dict[str, Any]]]:
+        """按 template 获取已持久化的同类槽位函数钩子（跨语句复用）"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT hooks_json FROM slot_hooks WHERE template = ? LIMIT 1", (template,))
+            row = cursor.fetchone()
+            if row and row["hooks_json"]:
+                return json.loads(row["hooks_json"])
+        return None
+
+    def get_hook_stats(self) -> Dict[str, Any]:
+        """统计知识库中已积累的持久化钩子数量"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT COUNT(*) AS total FROM slot_hooks")
+            total = cursor.fetchone()["total"]
+            return {"total_bound_hooks": total}
+
+    # ----------------- 检索与查询方法 -----------------
+
     def search_fts(self, query: str, repo: Optional[str] = None, log_level: Optional[str] = None, limit: int = 50) -> List[LogEntry]:
-        """
-        利用 FTS5 进行 BM25 相关度排序的词法检索，并可组合仓库与日志级别过滤。
-        """
-        # 清理查询词中容易引起 FTS5 语法错误的特殊符号
+        """利用 FTS5 进行 BM25 相关度排序的词法检索"""
         safe_query = " ".join([f'"{token}"' for token in query.replace('"', '').split() if token])
         if not safe_query:
             return []
@@ -157,9 +208,7 @@ class KnowledgeBaseDB:
         min_params: Optional[int] = None,
         limit: int = 100
     ) -> List[LogEntry]:
-        """
-        常规多条件组合过滤检索
-        """
+        """常规多条件组合过滤检索"""
         sql = "SELECT * FROM log_entries WHERE 1=1"
         params: List[Any] = []
 
@@ -195,14 +244,18 @@ class KnowledgeBaseDB:
             cursor.execute("SELECT log_level, COUNT(*) as cnt FROM log_entries GROUP BY log_level")
             by_level = {row["log_level"]: row["cnt"] for row in cursor.fetchall()}
 
+            cursor.execute("SELECT COUNT(*) AS bound_hooks FROM slot_hooks")
+            bound_hooks = cursor.fetchone()["bound_hooks"]
+
             return {
                 "total_entries": total,
                 "by_repo": by_repo,
-                "by_level": by_level
+                "by_level": by_level,
+                "total_bound_hooks": bound_hooks
             }
 
     def export_to_jsonl(self, jsonl_path: str = "data/knowledge_base.jsonl") -> int:
-        """全量导出为 JSONL 文件以便人工审查与备份"""
+        """全量导出为 JSONL 文件"""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM log_entries ORDER BY repo, file_path, line_number")
