@@ -14,12 +14,22 @@ import re
 from typing import List, Optional, Tuple, Dict, Any
 from src.models import LogEntry
 from src.config import get_config
+from src.extractor.base import BaseLogExtractor
+from src.extractor.registry import ExtractorRegistry
 
 
-class GoLogExtractor:
+@ExtractorRegistry.register
+class GoLogExtractor(BaseLogExtractor):
     """
     针对 Go 语言（klog, logrus, zap, fmt, log 等）的静态日志提取器。
+    遵循 BaseLogExtractor 抽象协议并自动注册至 ExtractorRegistry。
     """
+
+    language = "go"
+    supported_extensions = {".go"}
+
+    def is_target_file(self, filename: str) -> bool:
+        return filename.endswith(".go") and not filename.endswith("_test.go")
 
     LOG_LEVELS = {
         "infof": "INFO", "info": "INFO", "infos": "INFO",

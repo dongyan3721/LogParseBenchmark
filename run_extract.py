@@ -1,14 +1,14 @@
 """
 多语言日志提取与知识库入库入口脚本
-支持自动根据仓库源文件类型路由到对应的语言提取器：
-- Java/Scala 仓库 (ZooKeeper, Kafka 等) -> JavaLogExtractor
-- Go 语言仓库 (Kubernetes, MinIO 等) -> GoLogExtractor
+基于 ExtractorRegistry 协议与注册中心，实现全自动的多语言探测与提取分发。
+新增提取器只需满足 BaseLogExtractor 抽象协议并注册，即可被本脚本即插即用调用。
 
 用法示例：
     # 提取单个指定仓库
     /opt/miniconda3/envs/torchdl/bin/python run_extract.py --repo kafka
     /opt/miniconda3/envs/torchdl/bin/python run_extract.py --repo minio
     /opt/miniconda3/envs/torchdl/bin/python run_extract.py --repo kubernetes
+    /opt/miniconda3/envs/torchdl/bin/python run_extract.py --repo zookeeper
 
     # 提取 repos 目录下的所有开源仓库
     /opt/miniconda3/envs/torchdl/bin/python run_extract.py --all
@@ -22,9 +22,9 @@ import time
 # 将当前根目录添加到模块搜索路径
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src.extractor.java_extractor import JavaLogExtractor
-from src.extractor.go_extractor import GoLogExtractor
+from src.extractor import ExtractorRegistry
 from src.storage.db import KnowledgeBaseDB
+from src.config import get_config
 
 
 def run_extraction(target_repo: str, db: KnowledgeBaseDB):
@@ -37,38 +37,22 @@ def run_extraction(target_repo: str, db: KnowledgeBaseDB):
     print(f"[*] 开始扫描仓库: {target_repo} ({repo_path})")
     print(f"==================================================")
 
-    # 自动探测仓库内的主要源文件类型
-    has_java = False
-    has_go = False
-    for root, dirs, files in os.walk(repo_path):
-        if "vendor" in dirs:
-            dirs.remove("vendor")
-        if "third_party" in dirs:
-            dirs.remove("third_party")
-        for f in files:
-            if f.endswith(".java"):
-                has_java = True
-            elif f.endswith(".go") and not f.endswith("_test.go"):
-                has_go = True
-            if has_java and has_go:
-                break
-        if has_java and has_go:
-            break
+    # 通过提取器注册中心自动探测该仓库包含的所有支持语言并获取提取器类
+    extractor_classes = ExtractorRegistry.get_extractors_for_repo(repo_path)
+    if not extractor_classes:
+        print(f"[!] 警告: 未在仓库 {target_repo} 中检测到当前已支持的语言源文件。")
+        supported = ExtractorRegistry.list_supported_languages()
+        print(f"    当前系统支持的语言: {supported}")
+        return
 
     entries = []
     t0 = time.time()
 
-    if has_java:
-        print(f"[*] 检测到 Java 代码，启动 JavaLogExtractor 扫描...")
-        java_ext = JavaLogExtractor(repo_name=target_repo, repo_path=repo_path)
-        j_entries = java_ext.extract_repo()
-        entries.extend(j_entries)
-
-    if has_go:
-        print(f"[*] 检测到 Go 代码，启动 GoLogExtractor 扫描...")
-        go_ext = GoLogExtractor(repo_name=target_repo, repo_path=repo_path)
-        g_entries = go_ext.extract_repo()
-        entries.extend(g_entries)
+    for ext_cls in extractor_classes:
+        print(f"[*] 激活 [{ext_cls.language.upper()}] 提取器 ({ext_cls.__name__})...")
+        extractor = ext_cls(repo_name=target_repo, repo_path=repo_path)
+        sub_entries = extractor.extract_repo()
+        entries.extend(sub_entries)
 
     extract_time = time.time() - t0
     print(f"[+] 仓库 [{target_repo}] 提取完成！总耗时: {extract_time:.2f} 秒，共提取到 {len(entries)} 条日志")
@@ -81,14 +65,17 @@ def run_extraction(target_repo: str, db: KnowledgeBaseDB):
 
 
 def main():
+    cfg = get_config()
     parser = argparse.ArgumentParser(description="LogParseBenchmark 多语言日志知识库提取工具")
     parser.add_argument("--repo", type=str, default="zookeeper", help="指定要提取的仓库名称 (例如 zookeeper, kafka, minio, kubernetes)")
     parser.add_argument("--all", action="store_true", help="自动提取 repos 目录下的所有仓库")
-    parser.add_argument("--db", type=str, default="data/knowledge_base.db", help="SQLite 数据库输出路径")
-    parser.add_argument("--jsonl", type=str, default="data/knowledge_base.jsonl", help="JSONL 导出路径")
+    parser.add_argument("--db", type=str, default=cfg.get("storage.db_path", "data/knowledge_base.db"), help="SQLite 数据库输出路径")
+    parser.add_argument("--jsonl", type=str, default=cfg.get("storage.jsonl_path", "data/knowledge_base.jsonl"), help="JSONL 导出路径")
     args = parser.parse_args()
 
     db = KnowledgeBaseDB(db_path=args.db)
+
+    print(f"[*] 当前已注册支持的日志抽取语言: {ExtractorRegistry.list_supported_languages()}")
 
     if args.all:
         repos_dir = "repos"

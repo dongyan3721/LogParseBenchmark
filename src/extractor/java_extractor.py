@@ -14,16 +14,22 @@ from typing import List, Optional, Tuple, Dict, Any
 import javalang
 from src.models import LogEntry
 from src.config import get_config
+from src.extractor.base import BaseLogExtractor
+from src.extractor.registry import ExtractorRegistry
 
 
-class JavaLogExtractor:
+@ExtractorRegistry.register
+class JavaLogExtractor(BaseLogExtractor):
     """
     针对 Java 语言（SLF4J / Log4j 等主流框架）的静态日志提取器。
+    遵循 BaseLogExtractor 抽象协议并自动注册至 ExtractorRegistry。
     """
+
+    language = "java"
+    supported_extensions = {".java"}
 
     LOG_LEVELS = {"info", "debug", "warn", "error", "trace"}
     LOGGER_QUALIFIERS = {"log", "logger", "LOG", "LOGGER", "s_logger"}
-    MAX_CONTEXT_TOKENS = 5000
 
     def __init__(self, repo_name: str, repo_path: str, max_context_tokens: Optional[int] = None):
         self.cfg = get_config()
