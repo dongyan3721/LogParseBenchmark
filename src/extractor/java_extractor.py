@@ -16,6 +16,7 @@ from src.models import LogEntry
 from src.config import get_config
 from src.extractor.base import BaseLogExtractor
 from src.extractor.registry import ExtractorRegistry
+from src.extractor.common import make_log_id
 
 
 @ExtractorRegistry.register
@@ -129,7 +130,7 @@ class JavaLogExtractor(BaseLogExtractor):
             # 提取注释（优先方法级 JavaDoc，退而求其次打印行前注释）
             docstring = self._extract_comments(code_lines, line_no, method_node)
 
-            log_id = f"{self.repo_name}_{class_name}_L{line_no}_{entry_idx}"
+            log_id = make_log_id(self.repo_name, class_name, line_no, entry_idx, rel_path)
 
             entry = LogEntry(
                 log_id=log_id,

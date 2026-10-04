@@ -46,3 +46,12 @@
 - [x] **Step 4.1: 学术指标体系**：实现 GA、PA、Cluster Precision/Recall 与 FGA 计算。
 - [x] **Step 4.2: Drain 原生算法集成**：基于固定深度树的经典解析器完整实现。
 - [x] **Step 4.3: 评测报告自动生成**：生成清晰的终端可视化对齐与精度评估报告。
+
+---
+
+## 阶段五：多语言新库克隆与抽取（已完成）
+- [x] **Step 5.1: 扩展 8 个新仓库克隆入库**：OpenRA (C#)、OpenXcom (C++)、Traffic Server (C++)、goproxy (Go)、colyseus (TS)、Redis (C)、gopeed (Go)、stalwart (Rust)。
+- [x] **Step 5.2: 新增四种语言提取器**：`CFamilyLogExtractor`（C+C++ 统一）、`CSharpLogExtractor`、`TypeScriptLogExtractor`、`RustLogExtractor`，新增公共词法工具库 `common.py`（字符串/注释掩码、括号配对、花括号作用域扫描、printf/{}/插值模板转换）。
+- [x] **Step 5.3: stalwart 专属 `trc` 体系适配**：从被提取仓库 `enums_impl.rs` 解析 as_str/description/level 映射表，还原真实日志行金标模板。
+- [x] **Step 5.4: Go zerolog 链式适配**：`X.Info().Str(...).Msgf(...)` 归一提取，`fmt.Errorf` 等非日志调用剔除。
+- [x] **Step 5.5: log_id 跨文件唯一化与全库重建**：log_id 附加相对文件路径消除同类同行碰撞，全量重建知识库（25,606 条），剔除旧库 `fmt.Errorf` 污染数据。

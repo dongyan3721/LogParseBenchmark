@@ -16,6 +16,7 @@ from src.models import LogEntry
 from src.config import get_config
 from src.extractor.base import BaseLogExtractor
 from src.extractor.registry import ExtractorRegistry
+from src.extractor.common import make_log_id
 
 
 @ExtractorRegistry.register
@@ -149,6 +150,9 @@ class GoLogExtractor(BaseLogExtractor):
 
             # 解析参数列表与 Oracle 模板
             res = self._parse_go_arguments(method, args_str)
+            if not res and not args_str:
+                # zerolog 链式风格: X.Info().Str("k", v).Msgf("...", ...)
+                res = self._parse_zerolog_chain(code, close_paren, method)
             if not res:
                 continue
 
@@ -165,7 +169,7 @@ class GoLogExtractor(BaseLogExtractor):
             docstring = self._extract_comments(code_lines, line_no, func_bounds)
 
             log_level = self.LOG_LEVELS.get(method.lower(), "INFO")
-            log_id = f"{self.repo_name}_{class_name}_L{line_no}_{len(entries) + 1}"
+            log_id = make_log_id(self.repo_name, class_name, line_no, len(entries) + 1, rel_path)
 
             entry = LogEntry(
                 log_id=log_id,
@@ -187,6 +191,54 @@ class GoLogExtractor(BaseLogExtractor):
             entries.append(entry)
 
         return entries
+
+    # zerolog 链式日志级别方法(空参起点)
+    ZEROLOG_LEVEL_METHODS = {
+        "Debug", "Info", "Warn", "Warning", "Error", "Fatal", "Trace", "Panic"
+    }
+
+    def _parse_zerolog_chain(self, code: str, close_paren: int, level_method: str) -> Optional[Tuple[str, str, List[str]]]:
+        """
+        解析 zerolog 链式调用：X.Info().Str("k", v).Err(err).Msgf("fmt %s", x)
+        模板从末端 .Msg(...)/.Msgf(...) 处提取，级别由 level_method 决定。
+        """
+        if level_method not in self.ZEROLOG_LEVEL_METHODS:
+            return None
+        i = close_paren + 1
+        n = len(code)
+        while i < n:
+            while i < n and code[i] in " \t\r\n":
+                i += 1
+            if i >= n or code[i] != ".":
+                return None
+            m = re.match(r'\.\s*(\w+)\s*\(', code[i:])
+            if not m:
+                return None
+            seg_name = m.group(1)
+            seg_open = i + m.end() - 1
+            seg_close = self._find_matching_paren(code, seg_open)
+            if seg_close == -1:
+                return None
+            if seg_name in ("Msg", "Msgf"):
+                seg_args = code[seg_open + 1:seg_close].strip()
+                args = self._split_arguments(seg_args)
+                if not args:
+                    return None
+                if seg_name == "Msgf":
+                    fmt_str = self._extract_string_literal(args[0])
+                    if fmt_str is None:
+                        return None
+                    template, p_count = self._go_fmt_to_template(fmt_str)
+                    return template, fmt_str, args[1:1 + p_count]
+                else:
+                    literal = self._extract_string_literal(args[0])
+                    if literal is None:
+                        return None
+                    if len(args) > 1:
+                        return literal + " " + " ".join("<*>" for _ in args[1:]), literal, args[1:]
+                    return literal, literal, []
+            i = seg_close + 1
+        return None
 
     def _parse_go_arguments(self, method: str, args_str: str) -> Optional[Tuple[str, str, List[str]]]:
         """

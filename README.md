@@ -30,9 +30,14 @@
 系统通过对主流分布式与云原生开源系统源代码进行深度语法遍历与结构化提炼，从源头确保日志模板为权威真实客观真值（Oracle Template）：
 
 1. **多语言生态日志语法挖掘**：
-   - **Java / Scala 体系**：基于 `javalang` 语法树精确提取 SLF4J、Log4j 等框架调用，自动解析字符串拼接、占位符通配化，并提取所属类名与方法节点。已收录 **ZooKeeper** (2,293 条)、**Kafka** (5,381 条)。
-   - **Go 语言体系**：支持 Kubernetes `klog`（`Infof`, `InfoS`, `ErrorS`, `V().Infof`）、`logrus`、`zap`、标准库 `log`/`fmt` 等主流日志框架，将 Go 动词格式串（`%s`, `%d`, `%v`, `%+v`, `%#v`, `%q`, `%w` 等）严密转义并对齐为 `<*>` 通配符。已收录 **MinIO** (1,200 条)、**Kubernetes** (21,108 条)。
-   - **全库规模**：当前 SQLite 知识库已全量收录 **29,982 条真实日志条目**，涵盖网络连接、分布式一致性、持久化存储、调度准入与安全鉴权等多领域。
+   - **Java / Scala 体系**：基于 `javalang` 语法树精确提取 SLF4J、Log4j 等框架调用，自动解析字符串拼接、占位符通配化，并提取所属类名与方法节点。已收录 **ZooKeeper** (2,307 条)、**Kafka** (5,417 条)、**Minecraft** (268 条)。
+   - **Go 语言体系**：支持 Kubernetes `klog`（`Infof`, `InfoS`, `ErrorS`, `V().Infof`）、`logrus`、`zap`、标准库 `log`/`fmt` 等主流日志框架，将 Go 动词格式串（`%s`, `%d`, `%v`, `%+v`, `%#v`, `%q`, `%w` 等）严密转义并对齐为 `<*>` 通配符，并支持 **zerolog** 链式 `X.Info().Str(...).Msgf(...)` 结构；标准库 `fmt.Errorf`、`Dialog` 等非日志构造函数已精确剔除。已收录 **MinIO** (343 条)、**Kubernetes** (6,858 条)、**Docker** (2,025 条)、**goproxy** (157 条)、**gopeed** (70 条)。
+   - **C / C++ 体系**：基于花括号作用域扫描的 C/C++ 统一提取器，覆盖 redis `serverLog(LL_WARNING, "fmt", ...)`、Traffic Server Diags 体系（`Dbg(CTL, ...)`、`Warning/Error/Status/Note/Fatal/Alert`、`TSError`、`SiteThrottled*`）与 OpenXcom 流式 Logger（`Log(LOG_INFO) << ...`），printf 动词（`%s`、`%d`、`%zu`、`%.*s`、`%m`、`%%` 等）严密对齐。已收录 **Redis** (919 条)、**Apache Traffic Server** (5,372 条)、**OpenXcom** (219 条)。
+   - **C# 体系**：覆盖 OpenRA 统一 `Log.Write(channel, $"...")` 入口，支持插值串、顶层 `+` 拼接与 `string.Format` 三种消息形态，按通道（debug/sync/exception 等）映射日志级别。已收录 **OpenRA** (210 条)。
+   - **TypeScript / JavaScript 体系**：覆盖 `logger.*` 与 `console.*` 两大族系，按 Node 控制台语义将模板字符串 `${expr}`、相邻字符串实参收拢归一为金标模板。已收录 **colyseus** (207 条)。
+   - **Rust 体系**：御 Stalwart 专属 `trc` crate 结构化事件体系（`trc::event!`、`.into_err()` 错误事件构造链），自动解析仓库内 `enums_impl.rs` 的 `as_str/description/level` 三组映射表，还原真实文本日志行 `description (event.id) key=<*>` 形式金标模板；同时兼容通用 `tracing`/`log` 宏。已收录 **Stalwart** (1,128 条)。
+   - **Python 体系**：基于 `ast` 语法树提取 logging / loguru 调用，支持 printf 风格、`%` 格式化、f-string 与常量传播。已收录 **uvicorn** (106 条)。
+   - **全库规模**：当前 SQLite 知识库已全量收录 **25,606 条真实日志条目**，涵盖网络连接、分布式一致性、持久化存储、调度准入、安全鉴权、网页游戏同步与邮件网关等多领域。
 2. **函数级上下文深度扩充 (Enclosing Method Context)**：
    - 提取日志调用所在的完整方法体（以 `5000 Token` 为预算上限）；
    - 超长函数智能截取以日志打印行为中心的滑动窗口，并严格保留函数签名作为头部背景；
@@ -196,6 +201,36 @@ class PythonLogExtractor(BaseLogExtractor):
 - `ExtractorRegistry` 会自动发现 `.py` 后缀；
 - 执行 `python run_extract.py --repo your_python_repo` 时，系统将**全自动识别并分发该提取器**，无需在提取主逻辑中编写任何 `if/else`！
 
+#### 公共多语言解析工具库 (`src/extractor/common.py`)
+
+`common.py` 为所有具体语言提取器提供共享的底层解析能力，新增提取器时可直接复用，避免各自重复造轮子：
+
+| 能力 | 函数 / 类 | 说明 |
+|---|---|---|
+| 字符串/注释掩码 | `blank_strings_and_comments(code, language)` | 将字符串字面量与注释整体空白化（`1:1` 对齐原文偏移）。搜索在掩码上做正则（杜绝注释/字符串伪日志调用），需要真实字面量时用同偏移回读原文 |
+| 实参拆分 | `split_args(args_str)` | 引号/括号/插值孔直感知的顶层逗号拆分 |
+| 括号配对 | `find_matching_paren(text, open_pos)` | 字符串感知的括号闭合定位 |
+| printf 模板化 | `c_printf_to_template_and_params(fmt, args)` | `%s/%d/%zu/%.*s/%m/%%` 等动词严转义为 `<*>`，并按 C 调用约定折叠 `*` 宽度/精度实参，保证槽位与实参严格对齐 |
+| {} 模板化 | `rust_format_to_template(fmt)` | Rust `{}/{:.2}/{0}/{name}` 格式位转为 `<*>` |
+| 字面量解析 | `parse_c_string` / `parse_js_string` / `parse_template_literal` / `parse_csharp_interpolated` | 依次支持 C 字面量、TS 单引号串、模板串 `${expr}`、C# 插值串 `{expr:format}` |
+| 作用域扫描 | `ScopeScanner(language).scan(masked)` + `locate_scope(scopes, line)` | 基于花括号配对定位日志所属 `class/struct`、函数/方法（含 `Class::method` 限定名拆分） |
+| 函数级上下文 | `get_expanded_context(lines, line, scope, max_tokens)` / `extract_preceding_comments(...)` | 5000 Token 预算内的完整函数窗口与前置 GoDoc/JavaDoc 注释 |
+| 领域标签 | `infer_domain_tags(file_path, class_name, template)` | 基于关键词列自动化推断 domain_tags |
+| 条目 ID | `make_log_id(repo, class_name, line_no, idx, rel_path)` | 跨文件唯一且确定性的主键（附加相对路径消歧，重复抽取幂等覆盖） |
+
+```python
+# 在提取器的 extract_from_code 中使用示例
+from src.extractor.common import (
+    blank_strings_and_comments, ScopeScanner, locate_scope,
+    get_expanded_context, make_log_id,
+)
+
+masked = blank_strings_and_comments(code, "cpp")          # 搜索用
+scopes = ScopeScanner("cpp").scan(masked)
+rel_path = os.path.relpath(file_path, self.repo_path)
+log_id = make_log_id(self.repo_name, class_name, line_no, idx, rel_path)
+```
+
 ---
 
 ### 5.2 常用规则 Hook 配置规范 (rule_hooks)
@@ -332,7 +367,7 @@ storage:
   output_dir: "output"
   prompt_dir: "prompt"
 
-# 源码日志提取器配置 (Java / Go)
+# 源码日志提取器配置 (Java/Go/Python/C/C++/C#/TS/Rust)
 extractor:
   max_context_tokens: 5000          # 提取方法函数体上下文的最大 Token 预算
   skip_dirs:
@@ -341,6 +376,10 @@ extractor:
     - ".github"
     - "build"
     - "target"
+    - ".git"
+    - "node_modules"
+    - "deps"
+    - "extern"
 
 # 基准评测集生成引擎配置
 benchmark:

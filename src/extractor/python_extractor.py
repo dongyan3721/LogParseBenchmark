@@ -17,6 +17,7 @@ from src.models import LogEntry
 from src.config import get_config
 from src.extractor.base import BaseLogExtractor
 from src.extractor.registry import ExtractorRegistry
+from src.extractor.common import make_log_id
 
 
 @ExtractorRegistry.register
@@ -132,7 +133,7 @@ class PythonLogExtractor(BaseLogExtractor):
             context_snippet = self._get_expanded_context(code_lines, line_no, func_node)
             docstring = self._extract_docstring(func_node, class_name, code_lines, line_no)
 
-            log_id = f"{self.repo_name}_{class_name}_L{line_no}_{entry_idx}"
+            log_id = make_log_id(self.repo_name, class_name, line_no, entry_idx, rel_path)
 
             entry = LogEntry(
                 log_id=log_id,

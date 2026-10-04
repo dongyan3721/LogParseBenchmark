@@ -40,7 +40,7 @@ storage:
   # 提示词日志留档根目录
   prompt_dir: "prompt"
 
-# 源码日志提取器配置 (Java / Go)
+# 源码日志提取器配置 (Java/Go/Python/C/C++/C#/TS/Rust)
 extractor:
   # 提取内联方法函数体上下文的最大 Token 预算
   max_context_tokens: 5000
@@ -52,6 +52,9 @@ extractor:
     - "build"
     - "target"
     - ".git"
+    - "node_modules"
+    - "deps"
+    - "extern"
 
 # 基准评测集生成引擎配置
 benchmark:
