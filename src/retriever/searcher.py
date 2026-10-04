@@ -31,33 +31,37 @@ class LogRetriever:
         query: str,
         repo: Optional[str] = None,
         log_level: Optional[str] = None,
-        limit: int = 30
+        limit: int = 30,
+        repo_name: Optional[str] = None,
+        unset_only: bool = False
     ) -> List[LogEntry]:
         """
         基于 FTS5 BM25 评分对模板、方法名、注释、参数进行关键词相关度检索。
         """
-        return self.db.search_fts(query=query, repo=repo, log_level=log_level, limit=limit)
+        return self.db.search_fts(query=query, repo=repo, log_level=log_level, limit=limit, repo_name=repo_name, unset_only=unset_only)
 
     def retrieve_for_intent(
         self,
         intent_query: str,
         repo: Optional[str] = None,
         target_count: int = 50,
-        enable_workload_balance: bool = True
+        enable_workload_balance: bool = True,
+        repo_name: Optional[str] = None,
+        unset_only: bool = False
     ) -> List[LogEntry]:
         """
         面向高层用户意图（如“分布式一致性与会话处理”）的智能检索策略。
         结合 FTS 关键词召回与日志级别（INFO/WARN/ERROR）比例均衡采样。
         """
         # 1. 尝试全量关键词召回
-        candidates = self.search_by_query(query=intent_query, repo=repo, limit=target_count * 3)
+        candidates = self.search_by_query(query=intent_query, repo=repo, limit=target_count * 3, repo_name=repo_name, unset_only=unset_only)
 
         # 2. 若意图未精准命中 FTS（例如查询词较抽象），降级抽取关键词再次检索，或按条件兜底
         if len(candidates) < target_count:
             # 提取意图中的核心词
             tokens = [t.strip() for t in intent_query.replace(",", " ").replace(";", " ").split() if len(t.strip()) > 2]
             for token in tokens:
-                sub_results = self.search_by_query(query=token, repo=repo, limit=target_count)
+                sub_results = self.search_by_query(query=token, repo=repo, limit=target_count, repo_name=repo_name, unset_only=unset_only)
                 # 按 log_id 去重添加
                 existing_ids = {c.log_id for c in candidates}
                 for item in sub_results:
@@ -67,7 +71,7 @@ class LogRetriever:
 
         # 3. 若仍不足，结合仓库常规条目补充
         if len(candidates) < target_count:
-            supplement = self.db.query_entries(repo=repo, limit=target_count - len(candidates))
+            supplement = self.db.query_entries(repo=repo, limit=target_count - len(candidates), repo_name=repo_name, unset_only=unset_only)
             existing_ids = {c.log_id for c in candidates}
             for item in supplement:
                 if item.log_id not in existing_ids:

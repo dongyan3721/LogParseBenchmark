@@ -200,6 +200,24 @@ class KnowledgeBaseDB:
                 return json.loads(row["hooks_json"])
         return None
 
+    def delete_slot_hooks(self, log_id: str, template: Optional[str] = None) -> int:
+        """
+        删除某条模板的持久化槽位钩子（执行校验失败时兜底剔除坏钩子）：
+        1. 精确匹配 log_id 的行无条件删除；
+        2. 若给定 template，则同模板字符串的复用记录一并删除，
+           使该模板恢复为 slot 未覆盖的悬挂状态，等待下次 LLM 请求重新填充。
+        返回删除的行数。
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM slot_hooks WHERE log_id = ?", (log_id,))
+            deleted = cursor.rowcount
+            if template:
+                cursor.execute("DELETE FROM slot_hooks WHERE template = ?", (template,))
+                deleted += cursor.rowcount
+            conn.commit()
+        return deleted
+
     def get_hook_stats(self) -> Dict[str, Any]:
         """统计知识库中已积累的持久化钩子数量（含分项目统计）"""
         with self._get_connection() as conn:
@@ -217,7 +235,15 @@ class KnowledgeBaseDB:
 
     # ----------------- 检索与查询方法 -----------------
 
-    def search_fts(self, query: str, repo: Optional[str] = None, log_level: Optional[str] = None, limit: int = 50) -> List[LogEntry]:
+    def search_fts(
+        self,
+        query: str,
+        repo: Optional[str] = None,
+        log_level: Optional[str] = None,
+        limit: int = 50,
+        repo_name: Optional[str] = None,
+        unset_only: bool = False
+    ) -> List[LogEntry]:
         """利用 FTS5 进行 BM25 相关度排序的词法检索。若未指定 repo，则跨全库所有开源项目检索"""
         safe_query = " ".join([f'"{token}"' for token in query.replace('"', '').split() if token])
         if not safe_query:
@@ -233,9 +259,17 @@ class KnowledgeBaseDB:
         if repo:
             sql += " AND m.repo = ?"
             params.append(repo)
+        if repo_name:
+            sql += " AND m.repo LIKE ?"
+            params.append(f"%{repo_name}%")
         if log_level:
             sql += " AND m.log_level = ?"
             params.append(log_level)
+        if unset_only:
+            sql += (
+                " AND NOT EXISTS (SELECT 1 FROM slot_hooks sh WHERE sh.log_id = m.log_id)"
+                " AND NOT EXISTS (SELECT 1 FROM slot_hooks sh2 WHERE sh2.template = m.template)"
+            )
 
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
@@ -251,7 +285,9 @@ class KnowledgeBaseDB:
         repo: Optional[str] = None,
         log_level: Optional[str] = None,
         min_params: Optional[int] = None,
-        limit: int = 100
+        limit: int = 100,
+        repo_name: Optional[str] = None,
+        unset_only: bool = False
     ) -> List[LogEntry]:
         """常规多条件组合过滤检索。若未指定 repo，跨全库检索"""
         sql = "SELECT * FROM log_entries WHERE 1=1"
@@ -260,12 +296,20 @@ class KnowledgeBaseDB:
         if repo:
             sql += " AND repo = ?"
             params.append(repo)
+        if repo_name:
+            sql += " AND repo LIKE ?"
+            params.append(f"%{repo_name}%")
         if log_level:
             sql += " AND log_level = ?"
             params.append(log_level)
         if min_params is not None:
             sql += " AND param_count >= ?"
             params.append(min_params)
+        if unset_only:
+            sql += (
+                " AND NOT EXISTS (SELECT 1 FROM slot_hooks sh WHERE sh.log_id = log_entries.log_id)"
+                " AND NOT EXISTS (SELECT 1 FROM slot_hooks sh2 WHERE sh2.template = log_entries.template)"
+            )
 
         sql += " LIMIT ?"
         params.append(limit)
@@ -276,13 +320,30 @@ class KnowledgeBaseDB:
             rows = cursor.fetchall()
             return [self._row_to_entry(r) for r in rows]
 
-    def sample_random_entries(self, n_templates: int, repo: Optional[str] = None) -> List[LogEntry]:
+    def sample_random_entries(
+        self,
+        n_templates: int,
+        repo: Optional[str] = None,
+        repo_name: Optional[str] = None,
+        unset_only: bool = False
+    ) -> List[LogEntry]:
         """随机筛选 n_templates 个不重复的日志模板条目。若 repo=None，则跨全库已收录系统混合抽样"""
         sql = "SELECT * FROM log_entries"
+        wheres: List[str] = []
         params: List[Any] = []
+
         if repo:
-            sql += " WHERE repo = ?"
+            wheres.append("repo = ?")
             params.append(repo)
+        if repo_name:
+            wheres.append("repo LIKE ?")
+            params.append(f"%{repo_name}%")
+        if unset_only:
+            wheres.append("NOT EXISTS (SELECT 1 FROM slot_hooks sh WHERE sh.log_id = log_entries.log_id)"
+                          " AND NOT EXISTS (SELECT 1 FROM slot_hooks sh2 WHERE sh2.template = log_entries.template)")
+
+        if wheres:
+            sql += " WHERE " + " AND ".join(wheres)
         sql += " GROUP BY template ORDER BY RANDOM() LIMIT ?"
         params.append(n_templates)
 

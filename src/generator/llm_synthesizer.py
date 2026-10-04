@@ -454,12 +454,9 @@ class LLMParamSynthesizer:
                         hooks = self.get_or_create_hooks(e, use_llm=True, record_prompt=record_prompt)
                         results[e.log_id] = hooks
                     except Exception as single_err:
-                        raise LLMSynthesisError(
-                            template=e.template,
-                            reason=f"批量降级为单条处理仍失败: {single_err}",
-                            raw_prompt=prompt_text,
-                            cause=single_err
-                        )
+                        # 单条回退失败也跳过，继续处理下一个模板，不因单点异常中断批次
+                        print(f"  [!] 模板 LLM 解析失败，已跳过: {e.template[:80]} -> {single_err}")
+                        results[e.log_id] = []
 
         return results
 

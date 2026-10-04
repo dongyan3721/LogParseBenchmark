@@ -56,6 +56,8 @@ def main():
 
     # 可选参数
     parser.add_argument("--repo", type=str, default=None, help="目标系统代码仓库 (默认: None，从全库所有开源项目中抽样)")
+    parser.add_argument("--repo-name", dest="repo_name", type=str, default=None, help="模板来源仓库的 SQL LIKE 模糊匹配 (即 repo LIKE '%repo-name%')")
+    parser.add_argument("--unset", action="store_true", help="仅选择所有槽位钩子均未填充 (即必须LLM学习学习) 的模板，默认 False")
     parser.add_argument("--use_llm", dest="use_llm", action="store_true", default=True, help="启用大模型分析并持久化入库 (默认开启)")
     parser.add_argument("--no_llm", dest="use_llm", action="store_false", help="禁用大模型分析，仅使用已持久化入库的钩子")
     parser.add_argument("--show-prompt", dest="show_prompt", action="store_true", help="是否将本次运行产生的所有 Prompt 保存为文件留档")
@@ -80,6 +82,8 @@ def main():
     print(f"[*] 期望均值行数  : {args.n_generated / args.n_templates:.2f} 行/模板")
     print(f"[*] 请求驱动模式  : {'批量合并模式 (--mode batch, Token上限: ' + str(args.max_tokens) + ')' if args.mode == 'batch' else '单个模板逐条请求 (--mode single, 默认)'}")
     print(f"[*] 来源仓库      : {args.repo if args.repo else "全库多源混合 (All Repos)"}")
+    print(f"[*] 仓库模糊匹配  : {args.repo_name if args.repo_name else '(关闭)'}")
+    print(f"[*] 仅未填充槽位  : {'开启 (--unset)' if args.unset else '关闭'}")
     print(f"[*] 大模型自动构建: {'已开启 (默认按需学习新模板入库)' if args.use_llm else '已禁用 (--no_llm 离线模式)'}")
     print(f"[*] Prompt 留档   : {'已开启 -> ' + prompt_run_dir if args.show_prompt else '未开启'}")
     print("-" * 65)
@@ -102,7 +106,9 @@ def main():
         show_prompt=args.show_prompt,
         prompt_dir=prompt_run_dir,
         mode=args.mode,
-        max_tokens_limit=args.max_tokens
+        max_tokens_limit=args.max_tokens,
+        repo_name=args.repo_name,
+        unset_only=args.unset
     )
 
     # 3. 导出符合 LogHub 标准的交付物

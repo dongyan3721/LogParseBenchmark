@@ -15,10 +15,11 @@ import json
 import numpy as np
 from typing import List, Dict, Any, Optional
 from src.retriever.searcher import LogRetriever
-from src.generator.llm_synthesizer import LLMParamSynthesizer
+from src.generator.llm_synthesizer import LLMParamSynthesizer, LLMSynthesisError
 from src.generator.aligner import LogAligner, SyntheticLogRecord
 from src.storage.db import KnowledgeBaseDB
 from src.config import get_config
+from src.models import LogEntry
 
 
 class BenchmarkBuilder:
@@ -39,6 +40,14 @@ class BenchmarkBuilder:
         self.synthesizer = LLMParamSynthesizer(db=self.db, env_path=env_path, config_path=config_path)
         self.aligner = LogAligner()
 
+    def _drop_broken_slot_hooks(self, entry: LogEntry) -> None:
+        """槽位代码执行失败后剔除坏钩子，使其回归 slot 未覆盖状态等待下轮 LLM 重学习"""
+        try:
+            removed = self.db.delete_slot_hooks(entry.log_id, template=entry.template)
+            print(f"  [♻️ 已剔除坏钩子] 数据库中删除 {removed} 条该模板槽位钩子记录，等待下轮 LLM 重学习")
+        except Exception as db_err:
+            print(f"  [!] 剔除坏钩子异常: {db_err}")
+
     def build(
         self,
         query: str,
@@ -49,7 +58,9 @@ class BenchmarkBuilder:
         show_prompt: bool = False,
         prompt_dir: Optional[str] = None,
         mode: str = "single",
-        max_tokens_limit: Optional[int] = None
+        max_tokens_limit: Optional[int] = None,
+        repo_name: Optional[str] = None,
+        unset_only: bool = False
     ) -> List[SyntheticLogRecord]:
         """
         根据自然语言意图检索条目并全自动合成对齐金标数据集。
@@ -62,7 +73,9 @@ class BenchmarkBuilder:
             intent_query=query,
             repo=repo,
             target_count=count,
-            enable_workload_balance=enable_workload_balance
+            enable_workload_balance=enable_workload_balance,
+            repo_name=repo_name,
+            unset_only=unset_only
         )
         print(f"[+] 检索完成，已获取 {len(entries)} 条候选日志模板，开始动态执行函数钩子对齐生成...")
 
@@ -82,17 +95,33 @@ class BenchmarkBuilder:
             )
             for i, entry in enumerate(entries, 1):
                 hooks = hooks_map.get(entry.log_id, [])
-                params = [(h.generate(), h.hook_type) for h in hooks]
+                if entry.template.count("<*>") > 0 and not hooks:
+                    print(f"  [⏭️ 跳过未能备好槽位的模板] {entry.template[:60]} -> 上一步 LLM 未产出有效槽位钩子")
+                    continue
+                try:
+                    params = [(h.generate(), h.hook_type) for h in hooks]
+                except Exception as hook_err:
+                    print(f"  [❌ 槽位代码执行异常，已跳过] {entry.template[:60]} -> {hook_err}")
+                    self._drop_broken_slot_hooks(entry)
+                    continue
                 record = self.aligner.assemble_record(line_id=i, entry=entry, params=params)
                 records.append(record)
         else:
             print(f"[*] 大模型调用模式: 单个模板逐条处理模式 (Single Mode, 默认)")
             for i, entry in enumerate(entries, 1):
-                params = self.synthesizer.synthesize_parameters(
-                    entry,
-                    use_llm=use_llm,
-                    record_prompt=show_prompt
-                )
+                try:
+                    params = self.synthesizer.synthesize_parameters(
+                        entry,
+                        use_llm=use_llm,
+                        record_prompt=show_prompt
+                    )
+                except LLMSynthesisError as llm_err:
+                    print(f"  [❌ LLM 生成失败，跳过该模板] {entry.template[:60]} -> {llm_err}")
+                    continue
+                except Exception as hook_err:
+                    print(f"  [❌ 槽位代码执行异常，已跳过] {entry.template[:60]} -> {hook_err}")
+                    self._drop_broken_slot_hooks(entry)
+                    continue
                 record = self.aligner.assemble_record(line_id=i, entry=entry, params=params)
                 records.append(record)
 
@@ -119,7 +148,9 @@ class BenchmarkBuilder:
         prompt_dir: Optional[str] = None,
         sigma_ratio: Optional[float] = None,
         mode: str = "single",
-        max_tokens_limit: Optional[int] = None
+        max_tokens_limit: Optional[int] = None,
+        repo_name: Optional[str] = None,
+        unset_only: bool = False
     ) -> List[SyntheticLogRecord]:
         """
         基于正态分布的自增益基准生成模式：
@@ -139,6 +170,8 @@ class BenchmarkBuilder:
         print(f"[*] 启动基于正态分布的基准日志生成引擎:")
         repo_display = repo if repo else "全库多源混合 (All Repos)"
         print(f"    • 目标开源仓库范围             : {repo_display}")
+        print(f"    • 仓库名称模糊匹配 (repo-name)  : {repo_name if repo_name else '(关闭)'}")
+        print(f"    • 仅抽未填槽位模板 (unset)      : {'是' if unset_only else '否'}")
         print(f"    • 随机抽取模板数 (n_templates) : {n_templates}")
         print(f"    • 目标生成总行数 (n_generated) : {n_generated}")
         print(f"    • 期望均值行数 (Mean per tmpl) : {n_generated / n_templates:.2f} 行")
@@ -147,7 +180,7 @@ class BenchmarkBuilder:
         print(f"=======================================================")
 
         # 1. 随机从数据库中抽取 n_templates 个不重复的模板
-        sampled_entries = self.db.sample_random_entries(n_templates=n_templates, repo=repo)
+        sampled_entries = self.db.sample_random_entries(n_templates=n_templates, repo=repo, repo_name=repo_name, unset_only=unset_only)
         actual_templates = len(sampled_entries)
         if actual_templates < n_templates:
             print(f"[!] 警告: 库中满足条件的模板数 ({actual_templates}) 少于请求数 ({n_templates})，将以 {actual_templates} 为准。")
@@ -200,39 +233,67 @@ class BenchmarkBuilder:
                 slot_c = entry.template.count("<*>")
                 print(f"  [{idx:02d}/{n_templates:02d}] 模板: {tmpl_preview} | 槽位数: {slot_c} | 计划生成: {count_for_tmpl} 行")
 
-                for _ in range(count_for_tmpl):
-                    params = [(h.generate(), h.hook_type) for h in hooks]
-                    record = self.aligner.assemble_record(
-                        line_id=global_line_id,
-                        entry=entry,
-                        params=params
-                    )
-                    records.append(record)
-                    global_line_id += 1
+                if slot_c > 0 and not hooks:
+                    print(f"  [⏭️ 跳过未能备好槽位的模板] {tmpl_preview} -> 上一步 LLM 未产出有效槽位钩子 (计划 {count_for_tmpl} 行被跳过)")
+                    continue
+
+                try:
+                    saved_records_len = len(records)
+                    saved_global_line_id = global_line_id
+                    for _ in range(count_for_tmpl):
+                        params = [(h.generate(), h.hook_type) for h in hooks]
+                        record = self.aligner.assemble_record(
+                            line_id=global_line_id,
+                            entry=entry,
+                            params=params
+                        )
+                        records.append(record)
+                        global_line_id += 1
+                except Exception as hook_err:
+                    # 回滚该模板已生成的部分日志行，确保坏钩子对应模板整体干净跳过
+                    del records[saved_records_len:]
+                    global_line_id = saved_global_line_id
+                    print(f"  [❌ 槽位代码执行异常，后续生成已跳过] {tmpl_preview} -> {hook_err}")
+                    self._drop_broken_slot_hooks(entry)
+                    continue
 
         else:
             print("[*] 执行单条模式: 逐个模板处理并生成日志行 (Single Mode, 默认)...")
             print("\n[*] 开始执行模板钩子解析与日志生成流水线:")
             for idx, (entry, count_for_tmpl) in enumerate(zip(sampled_entries, counts), 1):
-                hooks = self.synthesizer.get_or_create_hooks(
-                    entry,
-                    use_llm=use_llm,
-                    record_prompt=show_prompt
-                )
+                try:
+                    hooks = self.synthesizer.get_or_create_hooks(
+                        entry,
+                        use_llm=use_llm,
+                        record_prompt=show_prompt
+                    )
+                except LLMSynthesisError as llm_err:
+                    print(f"  [❌ LLM 生成失败，跳过该模板] {entry.template[:60]} -> {llm_err}")
+                    continue
 
                 tmpl_preview = (entry.template[:60] + "...") if len(entry.template) > 60 else entry.template
                 slot_c = entry.template.count("<*>")
                 print(f"  [{idx:02d}/{n_templates:02d}] 模板: {tmpl_preview} | 槽位数: {slot_c} | 计划生成: {count_for_tmpl} 行")
 
-                for _ in range(count_for_tmpl):
-                    params = [(h.generate(), h.hook_type) for h in hooks]
-                    record = self.aligner.assemble_record(
-                        line_id=global_line_id,
-                        entry=entry,
-                        params=params
-                    )
-                    records.append(record)
-                    global_line_id += 1
+                try:
+                    saved_records_len = len(records)
+                    saved_global_line_id = global_line_id
+                    for _ in range(count_for_tmpl):
+                        params = [(h.generate(), h.hook_type) for h in hooks]
+                        record = self.aligner.assemble_record(
+                            line_id=global_line_id,
+                            entry=entry,
+                            params=params
+                        )
+                        records.append(record)
+                        global_line_id += 1
+                except Exception as hook_err:
+                    # 回滚该模板已生成的部分日志行，并从库中剔除坏钩子
+                    del records[saved_records_len:]
+                    global_line_id = saved_global_line_id
+                    print(f"  [❌ 槽位代码执行异常，后续生成已跳过] {tmpl_preview} -> {hook_err}")
+                    self._drop_broken_slot_hooks(entry)
+                    continue
 
         final_hooks_count = self.db.get_hook_stats().get("total_bound_hooks", 0)
         newly_learned = final_hooks_count - initial_hooks_count
