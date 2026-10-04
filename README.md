@@ -411,6 +411,25 @@ evaluator:
 /opt/miniconda3/envs/torchdl/bin/python run_extract.py --all
 ```
 
+#### 脏模板清理脚本 (scripts/clean_dirty_templates.py)
+提取器缺陷（如 Java 字符串拼接分支漏做 `{} → <*>` 归一）会在库中沉淀"占位符未通配化"的脏模板，破坏"槽位数以模板实际 `<*>` 为准"的生成契约。该脚本用于预检与清理：
+
+```bash
+# 1) 预检 (默认 dry-run，只打印统计与样本，不动数据库)
+/opt/miniconda3/envs/torchdl/bin/python scripts/clean_dirty_templates.py
+
+# 2) 正式清理 (执行前自动整库备份至 data/backups/)
+/opt/miniconda3/envs/torchdl/bin/python scripts/clean_dirty_templates.py --apply
+
+# 3) 仅清理指定仓库
+/opt/miniconda3/envs/torchdl/bin/python scripts/clean_dirty_templates.py --repo kafka --apply
+
+# 4) 连同低置信残片一并清理 (ASCII-art / 无可读字符残片)
+/opt/miniconda3/envs/torchdl/bin/python scripts/clean_dirty_templates.py --apply --include-low-confidence
+```
+
+识别规则分两档：高置信（`{}`、`%s`、`{0}`、`${}` 等未归一占位符，默认清理）与低置信（无可读字符残片，需显式开启）。清理时同步删除对应 `slot_hooks`，使模板回归"槽位未覆盖"状态，等待重新抽取或大模型填充。
+
 ### 7.2 正态分布模板与行数长尾仿真流水线
 ```bash
 # 常用基准生成: 随机抽选 15 个模板，按正态分布生成 60 行日志，启用 64k 批量模式并执行 Drain 评测
