@@ -14,6 +14,7 @@
   - [5.2 常用规则 Hook 配置规范 (rule_hooks)](#52-常用规则-hook-配置规范-rule_hooks)
   - [5.3 智能参数推断与 0 API 开销缓存跳过原理](#53-智能参数推断与-0-api-开销缓存跳过原理)
   - [5.4 数据库版本化演进与 Alembic 迁移管理规范](#54-数据库版本化演进与-alembic-迁移管理规范)
+  - [5.4 数据库版本化演进与 Alembic 迁移管理规范](#54-数据库版本化演进与-alembic-迁移管理规范)
 - [六、 全局配置规范 (config.yml 与 .env)](#六-全局配置规范-configyml-与-env)
 - [七、 快速开始与使用指南 (CLI Usage)](#七-快速开始与使用指南-cli-usage)
   - [7.1 源代码日志挖掘与知识库构建](#71-源代码日志挖掘与知识库构建)
@@ -283,6 +284,24 @@ def generate() -> str:
 
 ---
 
+### 5.4 数据库版本化演进与 Alembic 迁移管理规范
+
+为了让系统达到生产发布级工程质量，项目引入了官方标准的数据库版本迁移框架 **Alembic**（基于 SQLAlchemy）。
+
+#### 1. 核心架构与动态集成
+- **单一可信配置源**： 动态加载  中的 ，自动桥接 ，绝不硬编码 SQLite 连接串；
+- **SQLite 批处理迁移支持**：开启 ，彻底解决 SQLite 原生不支持复杂 （如修改列类型、删除主键约束）的痛点，支持无损重构；
+- **启动自动升级检查**：在  中无缝嵌入了 Alembic 编程式自动迁移生命周期，每次应用启动时自动检测并升级到  版本；
+- **全版本历史溯源**：在数据库内通过  表严格记录当前 Schema 版本号，杜绝多开发者协同与多环境部署时的表结构冲突。
+
+#### 2. 当前基线版本 (Baseline Migration)
+- 当前基线版本为 ，完整固化了：
+  - 核心主表  及关系索引 (, , )；
+  - 槽位持久化表 （含  来源标识列与双向索引）；
+  - FTS5 全文检索引擎虚表 。
+
+---
+
 ## 六、 全局配置规范 (config.yml 与 .env)
 
 系统贯彻**敏感信息与常规配置分离**原则：
@@ -365,6 +384,8 @@ evaluator:
 /opt/miniconda3/envs/torchdl/bin/python run_normal_distribution.py --repo kafka --n_templates 10 --n_generated 50 --batch --eval
 ```
 
+  - [7.4 数据库版本管理与迁移 (Alembic CLI)](#74-数据库版本管理与迁移-alembic-cli)
+
 ### 7.3 自然语言意图驱动生成流水线
 ```bash
 # 基于自然语言场景意图从全库检索并组装金标评测集
@@ -388,6 +409,14 @@ evaluator:
 # 创建新的数据库迁移版本 (当修改表结构、增加字段或新建索引时)
 /opt/miniconda3/envs/torchdl/bin/python -m alembic revision -m "add_new_feature_table"
 ```
+
+---
+
+
+### 7.4 数据库版本管理与迁移 (Alembic CLI)
+e67b195d0912 (head)
+<base> -> e67b195d0912 (head), initial_schema
+Generating /Users/santa_antilles/Desktop/LogParseBenchmark/alembic/versions/8fc64565b6ba_add_new_feature_table.py ...  done
 
 ---
 

@@ -7,10 +7,12 @@ from src.extractor.base import BaseLogExtractor
 from src.extractor.registry import ExtractorRegistry
 from src.extractor.java_extractor import JavaLogExtractor
 from src.extractor.go_extractor import GoLogExtractor
+from src.extractor.python_extractor import PythonLogExtractor
 
 __all__ = [
     "BaseLogExtractor",
     "ExtractorRegistry",
     "JavaLogExtractor",
     "GoLogExtractor",
+    "PythonLogExtractor",
 ]

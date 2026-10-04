@@ -44,20 +44,34 @@ class GoLogExtractor(BaseLogExtractor):
         "klog", "logrus", "logger", "log", "glog", "zap", "console", "fmt"
     }
 
+    # 全部受支持的日志方法名 (长名在前避免 Info 前缀击穿 Infof)
+    LOG_METHOD_NAMES = {
+        "Infof", "Info", "InfoS", "Warningf", "Warning", "Warnf", "Warn",
+        "Errorf", "ErrorS", "Error", "Fatalf", "Fatal", "Debugf", "Debug",
+        "Tracef", "Trace", "Printf", "Println",
+    }
+
+    # 非日志语义的错误构造调用 (如 fmt.Errorf 仅构造 error，不落日志)
+    NON_LOG_METHODS_BY_BASE = {
+        "fmt": {"Error", "Errorf", "Fatal", "Fatalf"},
+    }
+
     # Go 格式化动词匹配正则: 支持 %s, %10d, %0.2f, %v, %+v, %#v, %q, %w, %T, %% 等
     GO_FMT_RE = re.compile(r'%(?:\[\d+\])?[-+# 0]*\d*(?:\.\d+)?[a-zA-Z%]')
 
-    # 匹配日志调用头部: 例如 klog.Infof(, klog.V(2).Infof(, logrus.WithFields(...).Infof(, logger.Error(
-    CALL_PATTERN = re.compile(
-        r'\b((?:klog(?:\.V\s*\([^)]*\))?|logrus|logger|log|glog|zap|console|fmt))\s*\.\s*'
-        r'(Infof|Warningf|Warnf|Errorf|Fatalf|Printf|InfoS|ErrorS|Info|Warn|Warning|Error|Fatal|Debug|Debugf)\s*\(',
-        re.MULTILINE
-    )
+    # 匹配任意方法调用点 (随后按方法名与链式基座过滤)
+    METHOD_CALL_RE = re.compile(r'\.\s*([A-Za-z_]\w*)\s*\(', re.MULTILINE)
 
     # 匹配函数或方法签名
     FUNC_PATTERN = re.compile(
         r'^\s*func\s+(?:\(\s*(?:(?:\w+)\s+)?\*?(\w+)\s*\)\s+)?(\w+)\s*\(',
         re.MULTILINE
+    )
+
+    # 日志入口变量赋值采集: entry := log.G(ctx) / logrus.WithField(...) 等
+    ENTRY_ASSIGN_RE = re.compile(
+        r'\b(\w+)\s*:?=\s*(?:log\.G\s*\(|logrus\.(?:NewEntry|WithField|WithFields|WithError|WithContext|StandardLogger)\s*\('
+        r'|klog\.New\s*\(|zap\.New\s*\(|console\.New\s*\()'
     )
 
     MAX_CONTEXT_TOKENS = 5000
@@ -103,11 +117,26 @@ class GoLogExtractor(BaseLogExtractor):
         # 1. 预先解析文件内所有函数/方法的起止区间与所属类/方法名
         func_ranges = self._index_functions(code_lines)
 
-        # 2. 扫描所有日志调用位置
-        for match in self.CALL_PATTERN.finditer(code):
-            logger_qualifier = match.group(1).strip()
-            method = match.group(2).strip()
-            start_pos = match.start()
+        # 2. 收集日志入口变量 (entry := log.G(ctx) 等)，支持变量式链式调用
+        entry_names = set(self.ENTRY_ASSIGN_RE.findall(code))
+
+        # 3. 扫描所有日志调用位置 (含 logrus.WithField(...).Infof 等链式形态)
+        for match in self.METHOD_CALL_RE.finditer(code):
+            method = match.group(1)
+            if method not in self.LOG_METHOD_NAMES:
+                continue
+            dot_pos = match.start()
+
+            # 向左回溯链式调用，定位基础日志器限定名
+            logger_qualifier = self._resolve_chain_base(code, dot_pos, entry_names)
+            if not logger_qualifier:
+                continue
+
+            # 过滤非日志语义调用 (如 fmt.Errorf 仅构造错误对象)
+            if method in self.NON_LOG_METHODS_BY_BASE.get(logger_qualifier, set()):
+                continue
+
+            start_pos = dot_pos
             call_open_paren = match.end() - 1
 
             # 寻找对应的闭合括号 ')'
@@ -360,6 +389,68 @@ class GoLogExtractor(BaseLogExtractor):
                         return i
             i += 1
         return -1
+
+    def _find_matching_paren_left(self, text: str, close_pos: int) -> int:
+        """寻找闭括号配对的开括号位置 (从右向左，字符串感知)"""
+        depth = 0
+        in_double_quote = False
+        in_backtick = False
+        i = close_pos
+        while i >= 0:
+            ch = text[i]
+            if in_double_quote:
+                if ch == '"':
+                    in_double_quote = False
+            elif in_backtick:
+                if ch == '`':
+                    in_backtick = False
+            else:
+                if ch == '"':
+                    in_double_quote = True
+                elif ch == '`':
+                    in_backtick = True
+                elif ch == ')':
+                    depth += 1
+                elif ch == '(':
+                    depth -= 1
+                    if depth == 0:
+                        return i
+            i -= 1
+        return -1
+
+    def _resolve_chain_base(self, code: str, dot_pos: int, entry_names: set) -> Optional[str]:
+        """
+        从方法调用点向左回溯链式调用 (log.G(ctx).WithError(err).Debugf 等)，
+        返回基础日志器限定名 (如 log / logrus / entry 变量名)；无法识别时返回 None。
+        """
+        pos = dot_pos
+        while pos > 0:
+            j = pos - 1
+            while j >= 0 and code[j] in " \t\n\r":
+                j -= 1
+
+            # 链式段: .Name(...) 整体回溯至该段起点
+            if j >= 0 and code[j] == ')':
+                open_pos = self._find_matching_paren_left(code, j)
+                if open_pos == -1:
+                    return None
+                seg = re.search(r'\.\s*([A-Za-z_]\w*)\s*$', code[:open_pos])
+                if not seg:
+                    return None
+                pos = seg.start()
+                continue
+
+            # 链条基座标识符
+            base = re.search(r'([A-Za-z_]\w*)\s*$', code[:pos])
+            if not base:
+                return None
+            name = base.group(1)
+            if name in self.LOGGER_NAMES or name in entry_names:
+                return name
+            if name.endswith(("logger", "Logger", "log", "Log", "entry", "Entry")):
+                return name
+            return None
+        return None
 
     def _index_functions(self, lines: List[str]) -> List[Dict[str, Any]]:
         """为源文件中的全部函数/方法建立起止行号索引"""

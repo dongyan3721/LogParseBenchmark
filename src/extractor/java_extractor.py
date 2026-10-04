@@ -28,8 +28,22 @@ class JavaLogExtractor(BaseLogExtractor):
     language = "java"
     supported_extensions = {".java"}
 
-    LOG_LEVELS = {"info", "debug", "warn", "error", "trace"}
+    LOG_LEVELS = {"info", "debug", "warn", "error", "trace", "severe", "warning",
+                  "fine", "finer", "finest", "config", "log"}
     LOGGER_QUALIFIERS = {"log", "logger", "LOG", "LOGGER", "s_logger"}
+
+    # 方法名 -> 标准日志级别 (兼容 SLF4J/Log4j 与 java.util.logging 风格)
+    MEMBER_LEVEL_MAP = {
+        "info": "INFO", "debug": "DEBUG", "warn": "WARN", "warning": "WARN",
+        "error": "ERROR", "severe": "ERROR", "trace": "TRACE",
+        "fine": "DEBUG", "finer": "DEBUG", "finest": "DEBUG", "config": "INFO",
+    }
+
+    # java.util.logging.Level.XXX -> 标准日志级别
+    JUL_LEVEL_MAP = {
+        "SEVERE": "ERROR", "WARNING": "WARN", "INFO": "INFO", "CONFIG": "INFO",
+        "FINE": "DEBUG", "FINER": "DEBUG", "FINEST": "DEBUG", "OFF": "ERROR",
+    }
 
     def __init__(self, repo_name: str, repo_path: str, max_context_tokens: Optional[int] = None):
         self.cfg = get_config()
@@ -80,10 +94,20 @@ class JavaLogExtractor(BaseLogExtractor):
                 continue
 
             qualifier = node.qualifier or ""
-            if qualifier and qualifier not in self.LOGGER_QUALIFIERS and not qualifier.endswith("LOG") and not qualifier.endswith("Logger"):
+            if qualifier and qualifier not in self.LOGGER_QUALIFIERS and not qualifier.endswith("LOG") and not qualifier.endswith("Logger") and not qualifier.endswith("logger"):
                 continue
 
-            res = self._parse_arguments(node.arguments)
+            # JUL 显式级别调用 logger.log(Level.SEVERE, "msg", ...)：首参为级别
+            parse_arguments = node.arguments
+            if node.member.lower() == "log":
+                if not node.arguments or len(node.arguments) < 2:
+                    continue
+                log_level = self._map_java_level(node.arguments[0])
+                parse_arguments = node.arguments[1:]
+            else:
+                log_level = self.MEMBER_LEVEL_MAP.get(node.member.lower(), node.member.upper())
+
+            res = self._parse_arguments(parse_arguments)
             if not res:
                 continue
 
@@ -114,7 +138,7 @@ class JavaLogExtractor(BaseLogExtractor):
                 class_name=class_name,
                 method_name=method_name,
                 line_number=line_no,
-                log_level=node.member.upper(),
+                log_level=log_level,
                 logger_name=qualifier or "this",
                 template=template,
                 raw_pattern=raw_pattern,
@@ -236,6 +260,12 @@ class JavaLogExtractor(BaseLogExtractor):
         # 若未找到配对大括号，安全兜底截取
         return start_line, min(len(lines), start_line + 40)
 
+    def _map_java_level(self, node: Any) -> str:
+        """将 java.util.logging.Level.XXX 级别表达式映射为标准日志级别"""
+        if isinstance(node, javalang.tree.MemberReference):
+            return self.JUL_LEVEL_MAP.get((node.member or "").upper(), "INFO")
+        return "INFO"
+
     def _get_enclosing_class(self, path: List[Any]) -> str:
         for p in reversed(path):
             if isinstance(p, (javalang.tree.ClassDeclaration, javalang.tree.InterfaceDeclaration)):
@@ -339,9 +369,12 @@ class JavaLogExtractor(BaseLogExtractor):
 
     def _fallback_regex_extract(self, code: str, rel_path: str) -> List[LogEntry]:
         entries = []
-        pattern = re.compile(r'(LOG|logger|log)\.(info|debug|warn|error|trace)\s*\((.*?)\);', re.DOTALL)
+        pattern = re.compile(
+            r'(LOG|logger|log|LOGGER)\.(info|debug|warn|error|trace|severe|warning|fine|log)\s*\((.*?)\);',
+            re.DOTALL
+        )
         for i, match in enumerate(pattern.finditer(code)):
-            level = match.group(2).upper()
+            level = self.MEMBER_LEVEL_MAP.get(match.group(2).lower(), "INFO")
             raw_args = match.group(3).strip()
             str_match = re.search(r'"(.*?)"', raw_args)
             if str_match:
