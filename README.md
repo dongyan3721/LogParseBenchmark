@@ -32,12 +32,15 @@
 1. **多语言生态日志语法挖掘**：
    - **Java / Scala 体系**：基于 `javalang` 语法树精确提取 SLF4J、Log4j 等框架调用，自动解析字符串拼接、占位符通配化，并提取所属类名与方法节点。已收录 **ZooKeeper** (2,307 条)、**Kafka** (5,417 条)、**Minecraft** (268 条)。
    - **Go 语言体系**：支持 Kubernetes `klog`（`Infof`, `InfoS`, `ErrorS`, `V().Infof`）、`logrus`、`zap`、标准库 `log`/`fmt` 等主流日志框架，将 Go 动词格式串（`%s`, `%d`, `%v`, `%+v`, `%#v`, `%q`, `%w` 等）严密转义并对齐为 `<*>` 通配符，并支持 **zerolog** 链式 `X.Info().Str(...).Msgf(...)` 结构；标准库 `fmt.Errorf`、`Dialog` 等非日志构造函数已精确剔除。已收录 **MinIO** (343 条)、**Kubernetes** (6,858 条)、**Docker** (2,025 条)、**goproxy** (157 条)、**gopeed** (70 条)。
-   - **C / C++ 体系**：基于花括号作用域扫描的 C/C++ 统一提取器，覆盖 redis `serverLog(LL_WARNING, "fmt", ...)`、Traffic Server Diags 体系（`Dbg(CTL, ...)`、`Warning/Error/Status/Note/Fatal/Alert`、`TSError`、`SiteThrottled*`）与 OpenXcom 流式 Logger（`Log(LOG_INFO) << ...`），printf 动词（`%s`、`%d`、`%zu`、`%.*s`、`%m`、`%%` 等）严密对齐。已收录 **Redis** (919 条)、**Apache Traffic Server** (5,372 条)、**OpenXcom** (219 条)。
+   - **C / C++ 体系**：基于花括号作用域扫描的 C/C++ 统一提取器，覆盖 redis `serverLog(LL_WARNING, "fmt", ...)`、Traffic Server Diags 体系（`Dbg(CTL, ...)`、`Dbg_bw` 的 `{}` 占位风格、`Warning/Error/Status/Note/Fatal/Alert`、`TSError`、`SiteThrottled*`）、**NGINX** 日志宏族（`ngx_log_error` / `ngx_log_debug0-8`，含 nginx 私有格式符 `%V` 单参与 `%*s` 双参消费规则）、**PostgreSQL** `ereport/elog` 复合参数体系（`(errcode(...), errmsg("fmt", ...), errdetail(...))`）、OpenXcom 流式 Logger（`Log(LOG_INFO) << ...`），printf 动词（`%s`、`%d`、`%zu`、`%.*s`、`%m`、`%%` 等）严密对齐。已收录 **Redis** (919 条)、**Apache Traffic Server** (5,372 条)、**NGINX** (3,488 条)、**PostgreSQL** (12,122 条)、**OpenXcom** (219 条)。
    - **C# 体系**：覆盖 OpenRA 统一 `Log.Write(channel, $"...")` 入口，支持插值串、顶层 `+` 拼接与 `string.Format` 三种消息形态，按通道（debug/sync/exception 等）映射日志级别。已收录 **OpenRA** (210 条)。
    - **TypeScript / JavaScript 体系**：覆盖 `logger.*` 与 `console.*` 两大族系，按 Node 控制台语义将模板字符串 `${expr}`、相邻字符串实参收拢归一为金标模板。已收录 **colyseus** (207 条)。
    - **Rust 体系**：御 Stalwart 专属 `trc` crate 结构化事件体系（`trc::event!`、`.into_err()` 错误事件构造链），自动解析仓库内 `enums_impl.rs` 的 `as_str/description/level` 三组映射表，还原真实文本日志行 `description (event.id) key=<*>` 形式金标模板；同时兼容通用 `tracing`/`log` 宏。已收录 **Stalwart** (1,128 条)。
-   - **Python 体系**：基于 `ast` 语法树提取 logging / loguru 调用，支持 printf 风格、`%` 格式化、f-string 与常量传播。已收录 **uvicorn** (106 条)。
-   - **全库规模**：当前 SQLite 知识库已全量收录 **25,606 条真实日志条目**，涵盖网络连接、分布式一致性、持久化存储、调度准入、安全鉴权、网页游戏同步与邮件网关等多领域。
+   - **Python 体系**：基于 `ast` 语法树提取 logging / loguru / structlog 调用，支持 printf 风格、`%` 格式化、f-string、`.format()` 与常量传播。已收录 **Apache Airflow** (6,761 条)、**uvicorn** (106 条)。
+   - **Web 应用框架体系**：覆盖 Spring Boot 内置 `logback` / `commons-logging` 配置与启动期日志、**RuoYi**（Java + Vue 中后台管理框架）业务日志（涵盖用户、角色、菜单、定时任务等 CRUD 与鉴权异常语义，中文业务日志对下游模型理解业务域日志价值独特）。已收录 **Spring Boot** (467 条)、**RuoYi** (125 条)。
+   - **分布式 KV 存储体系**：覆盖 etcd 的 zap 结构化日志（Raft 选主、lease、watch、MVCC、集群成员变更）。已收录 **etcd** (480 条)。
+   - **搜索引擎体系**：覆盖 Elasticsearch / Lucene 的分片分配、段合并、索引写入、查询 DSL 与集群健康日志（Java）。已收录 **Elasticsearch** (13,485 条）。
+   - **全库规模**：当前 SQLite 知识库已全量收录 **64,000+ 条真实日志条目**，涵盖网络连接、分布式一致性、持久化存储、调度准入、安全鉴权、关系型数据库、全文检索、Web 服务器、邮件网关、网页游戏同步、数据编排与中后台业务管理等多领域。
 2. **函数级上下文深度扩充 (Enclosing Method Context)**：
    - 提取日志调用所在的完整方法体（以 `5000 Token` 为预算上限）；
    - 超长函数智能截取以日志打印行为中心的滑动窗口，并严格保留函数签名作为头部背景；
@@ -409,6 +412,34 @@ evaluator:
 
 # 全量提取 repos 目录下的所有开源仓库并导出全量 JSONL
 /opt/miniconda3/envs/torchdl/bin/python run_extract.py --all
+```
+
+#### 仓库克隆与版本号登记 (scripts/clone_repo.sh)
+所有外部仓库统一经该脚本克隆，克隆时自动采集 commit / tag / branch 并写入 `repos/REGISTRY.tsv`；抽取时同步登记到数据库 `repo_versions` 表，保证每批日志都可追溯到具体源码版本，避免后续维护时新旧版本数据混杂。
+
+```bash
+# 克隆并登记版本号 (--depth 1 浅克隆，克隆后剥离 .git 以节省磁盘)
+bash scripts/clone_repo.sh postgresql https://github.com/postgres/postgres
+
+# 查看已登记的版本信息
+sqlite3 -header -column data/knowledge_base.db "SELECT * FROM repo_versions;"
+```
+
+#### 分软件统计 SQL 维护脚本 (scripts/sql/)
+面向知识库运营的只读查询集，覆盖模板规模、槽位分布、钩子覆盖率与数据体检：
+
+| 脚本 | 用途 |
+| :--- | :--- |
+| `01_repo_overview.sql` | 分软件总览：模板总数/唯一模板数/槽位数/0 槽数/已钩子/待钩子/覆盖率 |
+| `02_repo_slot_hook_detail.sql` | 分软件 × 槽位数 的钩子覆盖明细，定位哪些槽位数未覆盖 |
+| `03_repo_hook_quality.sql` | 钩子质量审计：槽位错位、悬空钩子、0 槽挂钩、空钩子、钩子类型分布 |
+| `04_pending_templates.sql` | 待补钩子清单（预估 LLM 请求量），配合 `--unset` 抽样 |
+| `05_maintenance_queries.sql` | 日常维护：版本追溯、重复模板检测、log_id 冲突、脏模板定位 |
+
+```bash
+# 全部脚本均以只读查询组成，可直接投喂 sqlite3 CLI
+sqlite3 -header -column data/knowledge_base.db < scripts/sql/01_repo_overview.sql
+sqlite3 -header -column data/knowledge_base.db < scripts/sql/04_pending_templates.sql
 ```
 
 #### 脏模板清理脚本 (scripts/clean_dirty_templates.py)

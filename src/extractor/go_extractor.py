@@ -82,6 +82,7 @@ class GoLogExtractor(BaseLogExtractor):
         self.repo_name = repo_name
         self.repo_path = repo_path
         self.max_context_tokens = max_context_tokens if max_context_tokens is not None else self.cfg.get("extractor.max_context_tokens", 5000)
+        self.skip_dirs = set(self.cfg.get("extractor.skip_dirs", ["vendor", "third_party", ".github", "build", "target"]))
 
     def extract_repo(self) -> List[LogEntry]:
         """
@@ -300,16 +301,31 @@ class GoLogExtractor(BaseLogExtractor):
             return template, msg_str, params
 
         # 2. 格式化日志 (Infof, Errorf, Warningf, Printf, etc.)
+        # 注: Go 的格式化函数对 raw string 同样做动词替换，故不做引号风格区分
         if method_lower.endswith("f"):
             fmt_str = self._extract_string_literal(args[0])
             if fmt_str is not None:
                 template, p_count = self._go_fmt_to_template(fmt_str)
                 params = args[1:1 + p_count]
                 return template, fmt_str, params
+            # 2.1 拼接形态的格式化串 (如 Debugf(prefix + " no entity (%s)", a, b))
+            if "+" in args[0] and ('"' in args[0] or "`" in args[0]):
+                res = self._parse_concat_expression(args[0])
+                if res:
+                    template, raw, concat_params = res
+                    fmt_slots = template.count("<*>") - len(concat_params)
+                    if fmt_slots > 0:
+                        concat_params = concat_params + args[1:1 + fmt_slots]
+                    return template, raw, concat_params
 
         # 3. 纯静态或普通传参日志 (Info, Error, Warn, Fatal)
         first_str = self._extract_string_literal(args[0])
         if first_str is not None:
+            # 3.1 变参格式化风格 (如 minio logger.Info("... %s", v)): 消息串含动词且带额外实参
+            if len(args) > 1 and self.GO_FMT_RE.search(first_str):
+                template, p_count = self._go_fmt_to_template(first_str)
+                if p_count > 0:
+                    return template, first_str, args[1:1 + p_count]
             if len(args) == 1:
                 return first_str, first_str, []
             else:
@@ -319,7 +335,14 @@ class GoLogExtractor(BaseLogExtractor):
 
         # 4. 字符串拼接 (例如 "foo " + var + " bar")
         if "+" in args[0] and '"' in args[0]:
-            return self._parse_concat_expression(args[0])
+            res = self._parse_concat_expression(args[0])
+            if res:
+                template, raw, concat_params = res
+                # 拼接形态中的格式化动词需由调用级实参补齐 (如 Debugf(prefix+" (%s)", a))
+                fmt_slots = template.count("<*>") - len(concat_params)
+                if fmt_slots > 0:
+                    concat_params = concat_params + args[1:1 + fmt_slots]
+                return template, raw, concat_params
 
         return None
 
@@ -342,7 +365,11 @@ class GoLogExtractor(BaseLogExtractor):
         return template, params_count
 
     def _parse_concat_expression(self, expr: str) -> Optional[Tuple[str, str, List[str]]]:
-        """解析包含 + 的字符串拼接表达式"""
+        """
+        解析包含 + 的字符串拼接表达式。
+        拼接形态同样可能是格式化串 (如 console.Debugf(prefix + " no entity (%s)\\n", a, b))，
+        故对每个字面量段单独做 printf 动词归一化，动态段保持 <*> 顺序不变。
+        """
         parts = expr.split("+")
         tmpl_parts = []
         params = []
@@ -350,12 +377,13 @@ class GoLogExtractor(BaseLogExtractor):
             p_s = p.strip()
             s_val = self._extract_string_literal(p_s)
             if s_val is not None:
-                tmpl_parts.append(s_val)
+                # 字面量段内部可能含 printf 动词, 逐段归一化 (对应实参由调用方回填)
+                seg_tmpl, _seg_count = self._go_fmt_to_template(s_val)
+                tmpl_parts.append(seg_tmpl)
             else:
                 tmpl_parts.append("<*>")
                 params.append(p_s)
-        tmpl = "".join(tmpl_parts)
-        return tmpl, expr, params
+        return "".join(tmpl_parts), expr, params
 
     def _extract_string_literal(self, token: str) -> Optional[str]:
         """提取 Go 双引号或反引号字符串字面量"""
@@ -363,6 +391,16 @@ class GoLogExtractor(BaseLogExtractor):
         if (token.startswith('"') and token.endswith('"')) or (token.startswith('`') and token.endswith('`')):
             return token[1:-1]
         return None
+
+    @staticmethod
+    def _is_raw_string(token: str) -> bool:
+        """
+        判断是否为 Go 反引号原始字符串 (raw string literal)。
+        注意：Go 的格式化函数 (Printf/Infof 等) 对 raw string 同样做动词替换，
+        引号风格不影响格式化语义，故此方法仅用于非格式化分支的字面量判定。
+        """
+        token = token.strip()
+        return len(token) >= 2 and token.startswith('`') and token.endswith('`')
 
     def _split_arguments(self, args_str: str) -> List[str]:
         """语法敏感的参数列表拆分（考虑字符串与括号嵌套）"""

@@ -30,13 +30,14 @@ class SyntheticLogRecord:
     parameter_list: List[str]       # 填充的参数列表
     parameter_spans: List[Dict[str, Any]] # 每个变量在 content 中的精确起始与结束字符偏移量
     source_log_id: str              # 关联的知识库 LogEntry ID
+    repo: str = ""                  # 产生该模板的开源系统仓库名称 (Meta信息)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
-    def to_loghub_row(self) -> Dict[str, Any]:
+    def to_loghub_row(self, include_repo: bool = True) -> Dict[str, Any]:
         """转换为 Loghub-2k / Loghub-large 标准 CSV 行格式"""
-        return {
+        row = {
             "LineId": self.line_id,
             "Date": self.date,
             "Time": self.time,
@@ -46,6 +47,28 @@ class SyntheticLogRecord:
             "EventId": self.event_id,
             "EventTemplate": self.event_template,
             "ParameterList": str(self.parameter_list)
+        }
+        if include_repo:
+            row["Repo"] = self.repo
+        return row
+
+    def to_detail_row(self) -> Dict[str, Any]:
+        """转换为包含精确字符偏移与 Meta 信息的细粒度 CSV 行格式"""
+        import json
+        return {
+            "LineId": self.line_id,
+            "Repo": self.repo,
+            "Date": self.date,
+            "Time": self.time,
+            "Level": self.level,
+            "Component": self.component,
+            "Content": self.content,
+            "EventId": self.event_id,
+            "EventTemplate": self.event_template,
+            "ParameterList": str(self.parameter_list),
+            "ParameterSpans": json.dumps(self.parameter_spans, ensure_ascii=False),
+            "SourceLogId": self.source_log_id,
+            "RawLog": self.raw_log
         }
 
 
@@ -119,7 +142,8 @@ class LogAligner:
             event_template=template,
             parameter_list=param_values,
             parameter_spans=spans,
-            source_log_id=entry.log_id
+            source_log_id=entry.log_id,
+            repo=entry.repo or ""
         )
 
     def _render_content_with_spans(

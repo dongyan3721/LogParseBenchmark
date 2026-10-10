@@ -309,28 +309,191 @@ class BenchmarkBuilder:
         self._validate_records(records)
         return records
 
+    def build_benchmark(
+        self,
+        n_templates: int,
+        n_generated: int,
+        distribution: str = "normal",
+        exclude_repos: Optional[List[str]] = None,
+        repo: Optional[str] = None,
+        repo_name: Optional[str] = None,
+        fully_hooked_only: bool = True,
+        include_zero_param: bool = False,
+        sigma_ratio: Optional[float] = None,
+        use_llm: bool = False,
+        mode: str = "batch",
+        max_tokens_limit: Optional[int] = None,
+        show_prompt: bool = False,
+        prompt_dir: Optional[str] = None,
+    ) -> List[SyntheticLogRecord]:
+        """
+        LogHub 标准评测基准构建方法：
+        1. 筛选模板：从数据库随机抽取指定数量的模板，可限定必须完全填充（fully_hooked_only=True），
+           并支持按仓库黑名单排除（exclude_repos）；
+        2. 分布模型：支持离散正态分布 (distribution='normal') 与均匀分布 (distribution='uniform')；
+        3. 日志生成：根据每个模板已入库的槽位钩子离线高效生成，并执行 100% 自洽性验证；
+        4. 记录元数据：为每条日志记录保留其来源仓库 Repo 等 Meta 信息。
+        """
+        actual_sigma_ratio = sigma_ratio if sigma_ratio is not None else self.cfg.get("benchmark.normal_distribution.sigma_ratio", 0.3)
+
+        if n_templates <= 0:
+            raise ValueError(f"n_templates 必须为正整数 (当前: {n_templates})")
+        if n_generated < n_templates:
+            raise ValueError(f"n_generated ({n_generated}) 必须大于等于 n_templates ({n_templates})，以保证每个模板至少分配到 1 条日志。")
+
+        dist_name = "均匀分布 (Uniform)" if distribution.lower() == "uniform" else "正态分布 (Normal)"
+
+        print(f"\n=======================================================")
+        print(f"[*] 启动 LogHub 标准评测基准生成引擎:")
+        repo_display = repo if repo else "全库多源混合 (All Repos)"
+        print(f"    • 目标开源仓库范围             : {repo_display}")
+        print(f"    • 排除仓库列表 (Exclude Repos) : {', '.join(exclude_repos) if exclude_repos else '(无)'}")
+        print(f"    • 仅限槽位填充完全模板         : {'是' if fully_hooked_only else '否'}")
+        print(f"    • 是否允许包含无参模板         : {'是' if include_zero_param else '否'}")
+        print(f"    • 采样分布类型 (Distribution)  : {dist_name}")
+        print(f"    • 随机抽取模板数 (n_templates) : {n_templates}")
+        print(f"    • 目标生成总行数 (n_generated) : {n_generated}")
+        print(f"    • 期望均值行数 (Mean per tmpl) : {n_generated / n_templates:.2f} 行")
+        print(f"=======================================================")
+
+        # 1. 随机从数据库中抽取 n_templates 个不重复的完全填充模板 (支持排除仓库)
+        sampled_entries = self.db.sample_random_entries(
+            n_templates=n_templates,
+            repo=repo,
+            repo_name=repo_name,
+            exclude_repos=exclude_repos,
+            fully_hooked_only=fully_hooked_only,
+            include_zero_param=include_zero_param
+        )
+        actual_templates = len(sampled_entries)
+        if actual_templates == 0:
+            raise ValueError("未能从数据库中抽取出符合条件的模板（请检查 --exclude 参数或仓库是否含有已覆盖模板）。")
+        if actual_templates < n_templates:
+            print(f"[!] 警告: 库中满足条件的模板数 ({actual_templates}) 少于请求数 ({n_templates})，将以 {actual_templates} 为准。")
+            n_templates = actual_templates
+
+        # 2. 根据选定分布模型计算各模板行数分配
+        if distribution.lower() == "uniform":
+            base = n_generated // n_templates
+            rem = n_generated % n_templates
+            counts = np.full(n_templates, base, dtype=int)
+            if rem > 0:
+                extra_indices = np.random.choice(n_templates, size=rem, replace=False)
+                counts[extra_indices] += 1
+            print(f"[+] 均匀分布分配完成: Sum={np.sum(counts)}, 每模板基准={base} 行, 余数={rem} 行已随机分配, 范围=[{min(counts)}, {max(counts)}]")
+        else:
+            mu = n_generated / n_templates
+            sigma = max(1.0, mu * actual_sigma_ratio)
+
+            raw = np.random.normal(loc=mu, scale=sigma, size=n_templates)
+            raw = np.maximum(raw, 1.0)
+            counts = np.round(raw / np.sum(raw) * n_generated).astype(int)
+            counts = np.maximum(counts, 1)
+
+            diff = n_generated - int(np.sum(counts))
+            while diff != 0:
+                if diff > 0:
+                    idx = int(np.random.randint(0, n_templates))
+                    counts[idx] += 1
+                    diff -= 1
+                else:
+                    candidates = np.where(counts > 1)[0]
+                    if len(candidates) == 0:
+                        break
+                    idx = int(np.random.choice(candidates))
+                    counts[idx] -= 1
+                    diff += 1
+            print(f"[+] 正态分布分配完成: Sum={np.sum(counts)}, Mean={np.mean(counts):.2f}, Std={np.std(counts):.2f}, Min={min(counts)}, Max={max(counts)}")
+
+        records: List[SyntheticLogRecord] = []
+        global_line_id = 1
+
+        print("\n[*] 开始装配并生成各模板日志行:")
+        for idx, (entry, count_for_tmpl) in enumerate(zip(sampled_entries, counts), 1):
+            tmpl_preview = (entry.template[:60] + "...") if len(entry.template) > 60 else entry.template
+            slot_c = entry.template.count("<*>")
+            print(f"  [{idx:02d}/{n_templates:02d}] 来源: {entry.repo:<12s} | 模板: {tmpl_preview} | 槽位数: {slot_c} | 计划生成: {count_for_tmpl} 行")
+
+            hooks = []
+            if slot_c > 0:
+                try:
+                    hooks = self.synthesizer.get_or_create_hooks(
+                        entry,
+                        use_llm=use_llm,
+                        record_prompt=show_prompt
+                    )
+                except Exception as e:
+                    print(f"  [❌ 获取槽位钩子异常，跳过] {tmpl_preview} -> {e}")
+                    continue
+
+                if not hooks or len(hooks) < slot_c:
+                    print(f"  [⏭️ 跳过未完全填充的模板] {tmpl_preview} -> 实际钩子数 ({len(hooks)}) 小于槽位数 ({slot_c})")
+                    continue
+
+            try:
+                saved_records_len = len(records)
+                saved_global_line_id = global_line_id
+                for _ in range(count_for_tmpl):
+                    params = [(h.generate(), h.hook_type) for h in hooks]
+                    record = self.aligner.assemble_record(
+                        line_id=global_line_id,
+                        entry=entry,
+                        params=params
+                    )
+                    records.append(record)
+                    global_line_id += 1
+            except Exception as hook_err:
+                del records[saved_records_len:]
+                global_line_id = saved_global_line_id
+                print(f"  [❌ 槽位代码执行异常，后续生成已跳过] {tmpl_preview} -> {hook_err}")
+                self._drop_broken_slot_hooks(entry)
+                continue
+
+        print(f"\n[+] 全量生成完毕: 实际生成总行数 {len(records)}/{n_generated}")
+        print(f"    • 涉及开源仓库数: {len(set(r.repo for r in records))}")
+
+        # 自洽性校验
+        self._validate_records(records)
+        return records
+
     def export(
         self,
         records: List[SyntheticLogRecord],
         dataset_name: str,
-        output_dir: Optional[str] = None
+        output_dir: Optional[str] = None,
+        include_repo_in_structured: bool = True
     ) -> Dict[str, str]:
         """
-        导出数据集为 LogHub 标准结构化 CSV 与纯原始日志文件。
+        导出数据集为 LogHub 标准结构化 CSV、细粒度 Detail CSV、细粒度 Detail JSON 与纯原始日志文件。
+        两类 CSV 均包含 Repo Meta 信息列，标明产生该模板的来源仓库。
         """
         target_output_dir = output_dir or self.cfg.get("storage.output_dir", "output")
         os.makedirs(target_output_dir, exist_ok=True)
         output_dir = target_output_dir
         csv_path = os.path.join(output_dir, f"{dataset_name}_structured.csv")
+        detail_csv_path = os.path.join(output_dir, f"{dataset_name}_detail.csv")
         log_path = os.path.join(output_dir, f"{dataset_name}.log")
         json_path = os.path.join(output_dir, f"{dataset_name}_detail.json")
 
         fieldnames = ["LineId", "Date", "Time", "Level", "Component", "Content", "EventId", "EventTemplate", "ParameterList"]
+        if include_repo_in_structured:
+            fieldnames.append("Repo")
+
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             for r in records:
-                writer.writerow(r.to_loghub_row())\
+                writer.writerow(r.to_loghub_row(include_repo=include_repo_in_structured))
+
+        detail_fieldnames = [
+            "LineId", "Repo", "Date", "Time", "Level", "Component", "Content",
+            "EventId", "EventTemplate", "ParameterList", "ParameterSpans", "SourceLogId", "RawLog"
+        ]
+        with open(detail_csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=detail_fieldnames)
+            writer.writeheader()
+            for r in records:
+                writer.writerow(r.to_detail_row())
 
         with open(log_path, "w", encoding="utf-8") as f:
             for r in records:
@@ -340,12 +503,14 @@ class BenchmarkBuilder:
             json.dump([r.to_dict() for r in records], f, ensure_ascii=False, indent=2)
 
         print(f"[+] 数据集导出成功:")
-        print(f"    - 标准结构化金标 CSV: {csv_path}")
-        print(f"    - 原始输入日志文件  : {log_path}")
-        print(f"    - 细粒度 Span 实体集 : {json_path}")
+        print(f"    - 标准结构化金标 CSV (含 Repo Meta 列): {csv_path}")
+        print(f"    - 细粒度 Detail CSV (含 Repo Meta 列) : {detail_csv_path}")
+        print(f"    - 原始输入日志文件 (Raw Log)           : {log_path}")
+        print(f"    - 细粒度 Span 实体集 (JSON)            : {json_path}")
 
         return {
             "csv_path": csv_path,
+            "detail_csv_path": detail_csv_path,
             "log_path": log_path,
             "json_path": json_path
         }

@@ -82,10 +82,35 @@ from typing import List, Tuple, Dict, Any, Optional
 # 脏模板识别规则：规则名 -> (正则, 说明, 是否高置信)
 # 命中任一规则即视为脏模板；低置信规则需配合 --include-low-confidence 一并清理
 # --------------------------------------------------------------------------
+
+# printf 动词识别：排除 %% 转义与孤立字面百分号 (如 "AOF on <*>% growth")。
+# 判定方式：形如 %[flags][width][.prec][len]conv，且 conv 必须是真实动词字符集。
+_PRINTF_VERB_CHARS = "diouxXeEfFgGaAcspn"
+_PRINTF_VERB_RE = re.compile(
+    r'%(?:%|[-+ #0]*\d*(?:\.\d+)?(?:hh?|ll?|[Ljzt])?[' + _PRINTF_VERB_CHARS + r'])'
+)
+
+# 误报豁免：命中这些特征的模板视为"源码中的字面文案"，不做清理。
+# 典型场景：
+#   - Kafka SASL: "Received %x01 response ..."  (%x 是协议帧前缀字面量)
+#   - Java: "%nHere are the top Read paths:"   (%n 是 java.util.logging 行分隔符)
+#   - Redis: "AOF on <*>% growth"              (字面百分号)
+#   - ATS:  "conditions must be embraced in %%{}" (%% 转义 + 花括号文案)
+FALSE_POSITIVE_HINTS = re.compile(
+    r'%[nx]'      # %n 行分隔符 / %x 十六进制协议前缀
+    r'|%%'        # 已转义的字面百分号
+    r'|\B%(?![-+ #0-9.*]*[' + _PRINTF_VERB_CHARS + r'])'  # 孤立百分号 (前后非动词)
+)
+
+
+def is_false_positive(template: str) -> bool:
+    """判断模板中的残留占位符是否实为源码字面文案 (误报豁免)"""
+    return bool(FALSE_POSITIVE_HINTS.search(template))
+
 DIRTY_RULES: List[Tuple[str, Any, str, bool]] = [
     ("slf4j_placeholder", re.compile(r'\{\}'),
      "SLF4J 空花括号占位符未归一为 <*>", True),
-    ("printf_verb", re.compile(r'%[-+ #0-9.*]*[a-zA-Z]'),
+    ("printf_verb", _PRINTF_VERB_RE,
      "printf 动词未归一为 <*> (如 %s / %d / %w)", True),
     ("dotnet_index_placeholder", re.compile(r'\{\d+\}'),
      "C# string.Format 索引占位未归一为 <*> (如 {0})", True),
@@ -128,11 +153,11 @@ def scan_dirty(
     conn: sqlite3.Connection,
     repos: Optional[List[str]] = None,
     include_low_confidence: bool = False
-) -> Tuple[List[sqlite3.Row], Counter, Counter, Dict[str, List[sqlite3.Row]]]:
+) -> Tuple[List[sqlite3.Row], Counter, Counter, Dict[str, List[sqlite3.Row]], Counter]:
     """
     扫描脏模板。
     include_low_confidence=True 时额外纳入低置信规则命中项。
-    返回: (脏条目列表, 规则命中计数, 按仓库计数, 按规则样本)
+    返回: (脏条目列表, 规则命中计数, 按仓库计数, 按规则样本, 误报豁免计数)
     """
     sql = "SELECT log_id, repo, file_path, template, param_count FROM log_entries"
     params: List[Any] = []
@@ -149,6 +174,7 @@ def scan_dirty(
     dirty: List[sqlite3.Row] = []
     rule_counter: Counter = Counter()
     repo_counter: Counter = Counter()
+    fp_counter: Counter = Counter()
     samples: Dict[str, List[sqlite3.Row]] = defaultdict(list)
 
     for row in rows:
@@ -163,13 +189,17 @@ def scan_dirty(
 
         for name, pattern, _desc, _high in rules:
             if pattern.search(template):
+                # 误报豁免: 残留符号实为源码字面文案 (如 %n 行分隔符、%% 转义、孤立 %)
+                if is_false_positive(template):
+                    fp_counter[name] += 1
+                    break
                 dirty.append(row)
                 rule_counter[name] += 1
                 repo_counter[row["repo"]] += 1
                 samples[name].append(row)
                 break
 
-    return dirty, rule_counter, repo_counter, dict(samples)
+    return dirty, rule_counter, repo_counter, dict(samples), fp_counter
 
 
 def clean(
@@ -204,7 +234,8 @@ def print_report(
     repo_counter: Counter,
     samples: Dict[str, List[sqlite3.Row]],
     sample_limit: int,
-    total: int
+    total: int,
+    fp_counter: Optional[Counter] = None
 ) -> None:
     print("=" * 72)
     print("      🧹 LogParseBenchmark: 脏模板预检报告 (Clean Dirty Templates)")
@@ -224,6 +255,10 @@ def print_report(
         rule_desc[name] = desc + " [低置信]"
     for name, cnt in rule_counter.most_common():
         print(f"    - {name:<26} {humanize(cnt):>8} 条   ({rule_desc.get(name, '')})")
+
+    if fp_counter:
+        print(f"\n[·] 误报豁免 (源码字面文案，不清理) : {humanize(sum(fp_counter.values()))} 条"
+              f"  明细: {dict(fp_counter)}")
 
     print("\n[·] 按仓库分布:")
     for repo, cnt in repo_counter.most_common():
@@ -266,7 +301,7 @@ def main():
     conn = load_db(args.db)
     try:
         total = conn.execute("SELECT COUNT(*) AS c FROM log_entries").fetchone()["c"]
-        dirty, rule_counter, repo_counter, samples = scan_dirty(
+        dirty, rule_counter, repo_counter, samples, fp_counter = scan_dirty(
             conn, args.repos, include_low_confidence=args.low_confidence
         )
 
@@ -277,7 +312,7 @@ def main():
         print(f"[·] 连带清理槽位钩子   : {'是' if args.with_hooks else '否'}")
         print("-" * 72)
 
-        print_report(dirty, rule_counter, repo_counter, samples, args.samples, total)
+        print_report(dirty, rule_counter, repo_counter, samples, args.samples, total, fp_counter)
 
         if not dirty:
             print("\n[+] 无需清理，退出。")
@@ -300,7 +335,7 @@ def main():
         print(f"    - 删除槽位钩子记录  : {humanize(result['hooks'])} 条")
         print(f"    - 库内总条目        : {humanize(total)} -> {humanize(after)}")
 
-        remaining, rc, _rc, _s = scan_dirty(conn, args.repos, include_low_confidence=args.low_confidence)
+        remaining, rc, _rc, _s, _fp = scan_dirty(conn, args.repos, include_low_confidence=args.low_confidence)
         print(f"[+] 复查: 剩余脏模板 {humanize(len(remaining))} 条 (规则命中: {dict(rc)})")
 
         print("\n[i] 后续建议:")

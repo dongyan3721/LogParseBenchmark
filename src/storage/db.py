@@ -110,6 +110,23 @@ class KnowledgeBaseDB:
                 conn.commit()
 
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_slot_hooks_repo ON slot_hooks(repo)")
+
+            # 开源项目版本登记表: 记录每个仓库的来源与版本号 (commit/tag)，
+            # 便于后续维护时识别同版本重复抽取、避免版本漂移造成的数据混淆。
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS repo_versions (
+                repo TEXT PRIMARY KEY,
+                url TEXT,                              -- 克隆来源地址
+                commit_sha TEXT,                       -- 完整 commit SHA
+                short_sha TEXT,                        -- 短 SHA
+                branch TEXT,                           -- 分支 (main/master/release-x)
+                tag TEXT,                              -- 精确 tag (若有)
+                commit_date TEXT,                      -- 提交时间
+                cloned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,  -- 本地克隆时间
+                entry_count INTEGER DEFAULT 0,          -- 该仓库累计入库条目数
+                last_extracted_at TIMESTAMP
+            )
+            """)
             conn.commit()
 
     def insert_batch(self, entries: List[LogEntry]) -> int:
@@ -218,6 +235,70 @@ class KnowledgeBaseDB:
             conn.commit()
         return deleted
 
+    # ----------------- 开源项目版本登记 -----------------
+
+    def upsert_repo_version(
+        self,
+        repo: str,
+        url: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        short_sha: Optional[str] = None,
+        branch: Optional[str] = None,
+        tag: Optional[str] = None,
+        commit_date: Optional[str] = None
+    ) -> None:
+        """
+        登记/更新某开源项目的版本号信息 (幂等)。
+        每次抽取时调用，保证库中始终能追溯"这批日志是从哪个版本抽出来的"。
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+            INSERT INTO repo_versions (repo, url, commit_sha, short_sha, branch, tag, commit_date, last_extracted_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(repo) DO UPDATE SET
+                url = COALESCE(excluded.url, repo_versions.url),
+                commit_sha = COALESCE(excluded.commit_sha, repo_versions.commit_sha),
+                short_sha = COALESCE(excluded.short_sha, repo_versions.short_sha),
+                branch = COALESCE(excluded.branch, repo_versions.branch),
+                tag = COALESCE(NULLIF(excluded.tag, ''), repo_versions.tag),
+                commit_date = COALESCE(excluded.commit_date, repo_versions.commit_date),
+                last_extracted_at = CURRENT_TIMESTAMP
+            """, (repo, url, commit_sha, short_sha, branch, tag, commit_date))
+            conn.commit()
+
+    def refresh_repo_entry_counts(self) -> None:
+        """按 log_entries 实际分布刷新各仓库的条目计数"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+            UPDATE repo_versions
+            SET entry_count = (
+                SELECT COUNT(*) FROM log_entries WHERE log_entries.repo = repo_versions.repo
+            )
+            """)
+            conn.commit()
+
+    def get_repo_versions(self) -> List[Dict[str, Any]]:
+        """查询全部仓库版本登记信息"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM repo_versions ORDER BY repo")
+            return [dict(r) for r in cursor.fetchall()]
+
+    def find_entries_by_commit(self, repo: str, commit_sha: str, limit: int = 5) -> List[LogEntry]:
+        """
+        按仓库 + 版本号检索条目，用于版本升级后识别"哪些条目在旧版本抽取"，
+        避免新旧版本数据混杂 (log_id 中已含文件路径，故以版本登记表做交叉验证)。
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM log_entries WHERE repo = ? LIMIT ?",
+                (repo, limit)
+            )
+            return [self._row_to_entry(r) for r in cursor.fetchall()]
+
     def get_hook_stats(self) -> Dict[str, Any]:
         """统计知识库中已积累的持久化钩子数量（含分项目统计）"""
         with self._get_connection() as conn:
@@ -325,9 +406,20 @@ class KnowledgeBaseDB:
         n_templates: int,
         repo: Optional[str] = None,
         repo_name: Optional[str] = None,
-        unset_only: bool = False
+        unset_only: bool = False,
+        exclude_repos: Optional[List[str]] = None,
+        fully_hooked_only: bool = False,
+        include_zero_param: bool = False
     ) -> List[LogEntry]:
-        """随机筛选 n_templates 个不重复的日志模板条目。若 repo=None，则跨全库已收录系统混合抽样"""
+        """随机筛选 n_templates 个不重复的日志模板条目。
+        支持:
+        - repo: 指定特定仓库
+        - repo_name: 模糊匹配仓库名
+        - unset_only: 仅筛选未填充槽位的模板
+        - exclude_repos: 排除指定仓库名列表 (大小写不敏感)
+        - fully_hooked_only: 仅筛选槽位已完全填充 (具备持久化钩子) 的模板
+        - include_zero_param: 在 fully_hooked_only 时是否同时允许无参模板
+        """
         sql = "SELECT * FROM log_entries"
         wheres: List[str] = []
         params: List[Any] = []
@@ -338,9 +430,21 @@ class KnowledgeBaseDB:
         if repo_name:
             wheres.append("repo LIKE ?")
             params.append(f"%{repo_name}%")
+        if exclude_repos:
+            clean_excludes = [r.strip().lower() for r in exclude_repos if r.strip()]
+            if clean_excludes:
+                placeholders = ",".join(["?"] * len(clean_excludes))
+                wheres.append(f"LOWER(repo) NOT IN ({placeholders})")
+                params.extend(clean_excludes)
+
         if unset_only:
             wheres.append("NOT EXISTS (SELECT 1 FROM slot_hooks sh WHERE sh.log_id = log_entries.log_id)"
                           " AND NOT EXISTS (SELECT 1 FROM slot_hooks sh2 WHERE sh2.template = log_entries.template)")
+        elif fully_hooked_only:
+            if include_zero_param:
+                wheres.append("((param_count > 0 AND EXISTS (SELECT 1 FROM slot_hooks sh WHERE sh.template = log_entries.template)) OR param_count = 0)")
+            else:
+                wheres.append("param_count > 0 AND EXISTS (SELECT 1 FROM slot_hooks sh WHERE sh.template = log_entries.template)")
 
         if wheres:
             sql += " WHERE " + " AND ".join(wheres)

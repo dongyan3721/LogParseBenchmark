@@ -23,13 +23,28 @@ from src.extractor.common import (
     split_args,
     find_matching_paren,
     c_printf_to_template_and_params,
+    brace_format_to_template_and_params,
     parse_c_string,
     ScopeScanner,
     locate_scope,
     get_expanded_context,
     extract_preceding_comments,
     infer_domain_tags,
-   make_log_id,
+    make_log_id,
+)
+
+# NGINX 格式串匹配。nginx 沿用 printf 但扩展了自有格式符：
+#   %V / %v          : ngx_str_t*，消费 1 个实参
+#   %*s / %*.*s 等   : '*' 宽度 + 字符串，消费 2 个实参 (长度 + 字符串)
+#   其余为标准 printf 动词
+NGINX_FMT_RE = re.compile(
+    r'%(?:%'
+    r'|\*[.\d]*\*?\.?\d*[a-zA-Z]'                       # %*s / %*.*s 星号宽度形态
+    r'|(?:uz|ui|zi|ms|[lLqjzt])'                        # nginx 独有长度修饰符(必须整体匹配)
+    r'|hh|ll|ll?[a-zA-Z]'                                # 标准长度修饰符
+    r'|[-+# 0]*\d*(?:\.\d+)?[a-zA-Z%]'                    # 无修饰符的标准 printf 动词
+    r'|[-+# 0]*\d*(?:\.\d+)?'                             # 仅标志/宽度(异常形态)
+    r')'
 )
 
 
@@ -45,6 +60,7 @@ class CFamilyLogExtractor(BaseLogExtractor):
 
     # 日志宏/函数表: 名称 -> (格式串下标, 固定级别, 级别实参类型)
     #   级别实参类型: "LL"=redis LL_* 常量, "DL"=ATS DL_* 常量, "RML"=RedisModule 日志级别
+    # BRACE_PLACEHOLDER_MACROS: 使用 swoc::bwprint 的 {} 占位符风格 (非 printf)
     MACRO_SPECS: Dict[str, Tuple[int, Optional[str], Optional[str]]] = {
         # --- redis ---
         "serverLog": (1, None, "LL"),
@@ -83,6 +99,45 @@ class CFamilyLogExtractor(BaseLogExtractor):
         "TSDebug": (1, "DEBUG", None),
     }
 
+    # 使用 bwprint 风格 {} 占位符 (而非 printf 动词) 的日志宏
+    BRACE_PLACEHOLDER_MACROS = {"Dbg_bw"}
+
+    # NGINX 日志宏族: ngx_log_error/ngx_log_debug[0-8]/ngx_log_error_core
+    # 统一签名: (level, log, err, fmt, args...)
+    NGINX_LOG_MACROS = {
+        "ngx_log_error": 3, "ngx_log_error_core": 3,
+        "ngx_log_debug": 3, "ngx_log_debug_core": 2,
+        "ngx_log_debug0": 3, "ngx_log_debug1": 3, "ngx_log_debug2": 3,
+        "ngx_log_debug3": 3, "ngx_log_debug4": 3, "ngx_log_debug5": 3,
+        "ngx_log_debug6": 3, "ngx_log_debug7": 3, "ngx_log_debug8": 3,
+    }
+
+    # PostgreSQL 日志宏族: ereport/elog/ereport_domain
+    #   ereport(elevel, fmt, ...)              -> fmt 在下标 1
+    #   elog(elevel, fmt, ...)                 -> ereport(elevel, errmsg_internal(fmt,...))
+    #   ereport_domain(elevel, domain, fmt,..) -> fmt 在下标 2
+    PG_LOG_MACROS = {
+        "ereport": 1, "elog": 1, "ereport_domain": 2,
+    }
+
+    # PostgreSQL 级别常量映射 (elevel 枚举)
+    PG_LEVELS = {
+        "DEBUG5": "TRACE", "DEBUG4": "TRACE", "DEBUG3": "TRACE", "DEBUG2": "DEBUG",
+        "DEBUG1": "DEBUG", "LOG": "INFO", "LOG_SERVER_ONLY": "INFO",
+        "INFO": "INFO", "NOTICE": "INFO", "WARNING": "WARN",
+        "PGWARNING": "WARN", "WARNING_CLIENT_ONLY": "WARN",
+        "ERROR": "ERROR", "FATAL": "ERROR", "PANIC": "ERROR",
+        "COMMERROR": "ERROR", "COMMERROR_CLIENT_ONLY": "ERROR",
+        "DEBUG_elog_output": "DEBUG",
+    }
+
+    # NGINX 级别常量映射
+    NGINX_LEVELS = {
+        "NGX_LOG_STDERR": "ERROR", "NGX_LOG_EMERG": "ERROR", "NGX_LOG_ALERT": "ERROR",
+        "NGX_LOG_CRIT": "ERROR", "NGX_LOG_ERR": "ERROR", "NGX_LOG_WARN": "WARN",
+        "NGX_LOG_NOTICE": "INFO", "NGX_LOG_INFO": "INFO", "NGX_LOG_DEBUG": "DEBUG",
+    }
+
     # redis LL_* 级别常量映射
     LEVELS_LL = {
         "LL_DEBUG": "DEBUG", "LL_VERBOSE": "DEBUG", "LL_NOTICE": "INFO",
@@ -115,9 +170,19 @@ class CFamilyLogExtractor(BaseLogExtractor):
         "endl", "flush", "ends", "hex", "dec", "oct",
     }
 
+    # PostgreSQL 错误参数构造器: 主消息 errmsg / errmsg_internal
+    PG_MSG_BUILDERS = {"errmsg", "errmsg_internal", "errmsg_plural"}
+    # 附加上下文字段 (会补充消息上下文, 但主模板以 errmsg 为准)
+    PG_CONTEXT_BUILDERS = {"errdetail", "errdetail_internal", "errhint", "errcontext"}
+
     # 调用点正则: 阻断成员调用 (.Error / ->Error / ::Error) 与宏定义行
     CALL_RE = re.compile(
-        r'(?<![\w.:>])\b(' + "|".join(sorted(MACRO_SPECS.keys(), key=len, reverse=True)) + r')\s*\('
+        r'(?<![\w.:>])\b(' +
+        "|".join(sorted(list(MACRO_SPECS.keys())
+                        + list(NGINX_LOG_MACROS.keys())
+                        + list(PG_LOG_MACROS.keys()),
+                        key=len, reverse=True)) +
+        r')\s*\('
     )
 
     # 流式日志入口: Log(LOG_LEVEL) <<
@@ -201,6 +266,48 @@ class CFamilyLogExtractor(BaseLogExtractor):
 
         return entries
 
+    @staticmethod
+    def _nginx_fmt_to_template(fmt_str: str, args: List[str]) -> Tuple[str, List[str]]:
+        """
+        NGINX 格式串归一化。
+        nginx 沿用 printf 但扩展了自有格式符，其参数消费规则与标准 printf 不同：
+          - %V  : ngx_str_t*，消费 1 个实参，渲染为字符串
+          - %*s / %*.*s : 消费 2 个实参 (长度 + 字符串)，渲染为一个字符串
+          - %s/%d/%uz/%O/%M 等 : 消费 1 个实参
+        返回 (模板, 对齐后的参数列表)，槽位数与实参数严格一致。
+        """
+        parts: List[str] = []
+        params: List[str] = []
+        last_end = 0
+        ai = 0
+
+        def take(n: int) -> None:
+            nonlocal ai
+            for _ in range(n):
+                params.append(args[ai] if ai < len(args) else "unknown")
+                ai += 1
+
+        for m in NGINX_FMT_RE.finditer(fmt_str):
+            token = m.group(0)
+            parts.append(fmt_str[last_end:m.start()])
+            if token == "%%":
+                parts.append("%")
+            elif token.endswith("V") or token.endswith("v"):
+                # %V: 单个 ngx_str_t* 实参
+                parts.append("<*>")
+                take(1)
+            elif "*" in token:
+                # %*s 形态: 长度 + 字符串 两个实参，渲染为一个值
+                parts.append("<*>")
+                take(2)
+            else:
+                parts.append("<*>")
+                take(1)
+            last_end = m.end()
+
+        parts.append(fmt_str[last_end:])
+        return "".join(parts).rstrip("\n\r"), params
+
     # ------------------------------------------------------------------
     # printf 风格调用解析
     # ------------------------------------------------------------------
@@ -208,6 +315,36 @@ class CFamilyLogExtractor(BaseLogExtractor):
     def _parse_macro_call(self, macro: str, args_str: str) -> Optional[Tuple[str, str, List[str], str]]:
         """解析宏调用参数，返回 (模板, 原始格式串, 参数列表, 级别)"""
         args = split_args(args_str, "c_like")
+
+        # NGINX 日志宏族: (level, log, err, fmt, args...)
+        if macro in self.NGINX_LOG_MACROS:
+            fmt_index = self.NGINX_LOG_MACROS[macro]
+            if len(args) <= fmt_index:
+                return None
+            fmt_str = parse_c_string(args[fmt_index])
+            if fmt_str is None:
+                return None
+            level = "DEBUG" if "debug" in macro else self._resolve_nginx_level(args)
+            template, params = self._nginx_fmt_to_template(fmt_str, args[fmt_index + 1:])
+            return template, fmt_str, params, level
+
+        # PostgreSQL 日志宏族: (elevel, fmt, args...) / ereport_domain(elevel, domain, fmt, ...)
+        if macro in self.PG_LOG_MACROS:
+            fmt_index = self.PG_LOG_MACROS[macro]
+            if len(args) <= fmt_index:
+                return None
+            fmt_str = parse_c_string(args[fmt_index])
+            if fmt_str is None:
+                # PG 复合参数形态: (errcode(...), errmsg("fmt", args), errdetail(...))
+                res = self._parse_pg_composite(args, fmt_index)
+                if not res:
+                    return None
+                template, raw_pattern, params = res
+                return template, raw_pattern, params, self._resolve_pg_level(args)
+            level = self._resolve_pg_level(args)
+            template, params = c_printf_to_template_and_params(fmt_str, args[fmt_index + 1:])
+            return template, fmt_str, params, level
+
         fmt_index, fixed_level, level_kind = self.MACRO_SPECS[macro]
         if len(args) <= fmt_index:
             return None
@@ -218,8 +355,73 @@ class CFamilyLogExtractor(BaseLogExtractor):
 
         log_level = fixed_level or self._resolve_level(level_kind, args)
         call_args = args[fmt_index + 1:]
-        template, params = c_printf_to_template_and_params(fmt_str, call_args)
+        if macro in self.BRACE_PLACEHOLDER_MACROS:
+            # swoc::bwprint 风格: {} 占位符
+            template, params = brace_format_to_template_and_params(fmt_str, call_args)
+        else:
+            template, params = c_printf_to_template_and_params(fmt_str, call_args)
         return template, fmt_str, params, log_level
+
+    def _resolve_nginx_level(self, args: List[str]) -> str:
+        """从 NGX_LOG_* 级别常量解析日志级别"""
+        for arg in args[:1]:
+            m = re.search(r'\bNGX_LOG_[A-Z]+\b', arg)
+            if m:
+                return self.NGINX_LEVELS.get(m.group(0), "INFO")
+        return "INFO"
+
+    def _resolve_pg_level(self, args: List[str]) -> str:
+        """从 PostgreSQL elevel 枚举常量解析日志级别"""
+        for arg in args[:2]:
+            m = re.fullmatch(r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*', arg)
+            if m and m.group(1) in self.PG_LEVELS:
+                return self.PG_LEVELS[m.group(1)]
+        return "INFO"
+
+    def _parse_pg_composite(
+        self,
+        args: List[str],
+        fmt_index: int
+    ) -> Optional[Tuple[str, str, List[str]]]:
+        """
+        解析 PostgreSQL 复合错误参数形态:
+            ereport(WARNING, (errcode(ERRCODE_XXX),
+                              errmsg("fmt %s", arg),
+                              errdetail("..."), errhint("...")));
+        主模板取 errmsg/errmsg_internal 的格式串归一化结果；
+        errdetail/errhint/errcontext 作为附加上下文并入模板尾部 (同样归一为 <*>)。
+        """
+        payload = " ".join(args[fmt_index:])
+        if "(" not in payload:
+            return None
+
+        main_fmt: Optional[str] = None
+        main_params: List[str] = []
+        extras: List[str] = []
+        extra_params: List[str] = []
+
+        for builder in list(self.PG_MSG_BUILDERS) + list(self.PG_CONTEXT_BUILDERS):
+            for m in re.finditer(r'\b' + builder + r'\s*\(', payload):
+                open_paren = m.end() - 1
+                close_paren = find_matching_paren(payload, open_paren)
+                if close_paren == -1:
+                    continue
+                call_args = split_args(payload[open_paren + 1:close_paren], "c_like")
+                if not call_args:
+                    continue
+                fmt_str = parse_c_string(call_args[0])
+                if fmt_str is None:
+                    continue
+                tmpl, ps = c_printf_to_template_and_params(fmt_str, call_args[1:])
+                if builder in self.PG_MSG_BUILDERS and main_fmt is None:
+                    main_fmt, main_params = tmpl, ps
+                else:
+                    extras.append(f" ({builder}: {tmpl})")
+                    extra_params.extend(ps)
+
+        if main_fmt is None:
+            return None
+        return (main_fmt + "".join(extras)), main_fmt, main_params + extra_params
 
     def _resolve_level(self, level_kind: Optional[str], args: List[str]) -> str:
         """按级别常量类型解析日志级别"""

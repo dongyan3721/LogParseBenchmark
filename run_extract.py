@@ -18,6 +18,7 @@ import os
 import sys
 import argparse
 import time
+from typing import Optional
 
 # 将当前根目录添加到模块搜索路径
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -27,15 +28,55 @@ from src.storage.db import KnowledgeBaseDB
 from src.config import get_config
 
 
+def load_repo_version(repo_name: str) -> Optional[dict]:
+    """从 repos/REGISTRY.tsv 读取仓库版本登记信息 (由 scripts/clone_repo.sh 写入)"""
+    registry = os.path.join("repos", "REGISTRY.tsv")
+    if not os.path.exists(registry):
+        return None
+    try:
+        with open(registry, "r", encoding="utf-8") as f:
+            lines = [ln.rstrip("\n") for ln in f if ln.strip()]
+    except Exception:
+        return None
+    if not lines:
+        return None
+    header = lines[0].split("\t")
+    for ln in lines[1:]:
+        cols = ln.split("\t")
+        if cols and cols[0] == repo_name:
+            row = dict(zip(header, cols))
+            return {
+                "url": row.get("url"),
+                "commit_sha": row.get("commit"),
+                "short_sha": row.get("short_sha"),
+                "branch": row.get("branch"),
+                "tag": row.get("tag"),
+                "commit_date": row.get("commit_date"),
+            }
+    return None
+
+
 def run_extraction(target_repo: str, db: KnowledgeBaseDB):
     repo_path = os.path.join("repos", target_repo)
     if not os.path.exists(repo_path):
         print(f"[-] 目标仓库目录不存在: {repo_path}")
         return
 
-    print(f"\n==================================================")
-    print(f"[*] 开始扫描仓库: {target_repo} ({repo_path})")
-    print(f"==================================================")
+    # 登记该仓库的版本号 (来源 commit/tag)，便于后续维护追溯与去重
+    version_info = load_repo_version(target_repo)
+    if version_info:
+        db.upsert_repo_version(target_repo, **version_info)
+        print(f"\n==================================================")
+        print(f"[*] 开始扫描仓库: {target_repo} ({repo_path})")
+        print(f"[*] 版本号: {version_info.get('short_sha') or version_info.get('commit_sha')}"
+              f"{'  tag=' + version_info['tag'] if version_info.get('tag') else ''}"
+              f"  branch={version_info.get('branch')}")
+        print(f"==================================================")
+    else:
+        print(f"\n==================================================")
+        print(f"[*] 开始扫描仓库: {target_repo} ({repo_path})")
+        print(f"[!] 未在 repos/REGISTRY.tsv 中找到版本登记信息 (可执行 scripts/clone_repo.sh 克隆以自动登记)")
+        print(f"==================================================")
 
     # 通过提取器注册中心自动探测该仓库包含的所有支持语言并获取提取器类
     extractor_classes = ExtractorRegistry.get_extractors_for_repo(repo_path)
@@ -89,6 +130,17 @@ def main():
     # 导出全量 JSONL
     exported = db.export_to_jsonl(args.jsonl)
     print(f"\n[+] 全量数据已同步导出至 JSONL 文件: {args.jsonl} (共 {exported} 条记录)")
+
+    # 刷新各仓库条目计数并展示版本登记
+    db.refresh_repo_entry_counts()
+    versions = db.get_repo_versions()
+    if versions:
+        print("\n---------------- 开源项目版本登记 ----------------")
+        for v in versions:
+            tag = f" tag={v['tag']}" if v.get('tag') else ""
+            print(f"  {v['repo']:<16} {str(v.get('short_sha') or '-'):<10}{tag:<18} "
+                  f"条目={v.get('entry_count', 0):>6}  branch={v.get('branch') or '-'}")
+        print("-----------------------------------------------------")
 
     # 打印数据库总体统计
     stats = db.get_stats()

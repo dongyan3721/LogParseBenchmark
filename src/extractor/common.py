@@ -516,6 +516,46 @@ def c_printf_to_template_and_params(fmt: str, args: List[str]) -> Tuple[str, Lis
     return "".join(parts).rstrip("\n\r"), params
 
 
+def brace_format_to_template_and_params(fmt: str, args: List[str]) -> Tuple[str, List[str]]:
+    """
+    将 {} 风格占位符格式串 (如 swoc::bwprint、Rust format!、Python .format)
+    转换为 <*> 通配符，并按出现顺序对齐实参。
+    约定：{{ }} 为转义花括号，不计为槽位。
+    """
+    parts: List[str] = []
+    params: List[str] = []
+    i = 0
+    n = len(fmt)
+    while i < n:
+        ch = fmt[i]
+        if ch == "{":
+            if i + 1 < n and fmt[i + 1] == "{":
+                parts.append("{")
+                i += 2
+                continue
+            depth = 0
+            j = i
+            while j < n:
+                if fmt[j] == "{":
+                    depth += 1
+                elif fmt[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            parts.append("<*>")
+            params.append(args[len(params)] if len(params) < len(args) else "unknown")
+            i = j + 1
+            continue
+        if ch == "}" and i + 1 < n and fmt[i + 1] == "}":
+            parts.append("}")
+            i += 2
+            continue
+        parts.append(ch)
+        i += 1
+    return "".join(parts).rstrip("\n\r"), params
+
+
 def rust_format_to_template(fmt: str) -> Tuple[str, int]:
     """将 Rust {} 风格格式化槽位转换为 <*>，返回 (模板, 参数数目)。"""
     parts: List[str] = []

@@ -294,6 +294,80 @@ class JavaLogExtractor(BaseLogExtractor):
                 break
         return " ".join(comments)
 
+    def _normalize_placeholders(self, raw: str) -> Tuple[str, int]:
+        """
+        归一化 Java 生态中并存的多种占位符风格为 <*> 通配符，返回 (模板, 槽位数)。
+
+        支持三类占位符共存（按出现位置逐个扫描，先匹配优先）：
+        1. {}            SLF4J / Logback / Log4j2 的默认风格
+        2. %s %d %.2f ...  String.format / LogMessage.format 的 printf 风格
+                        （JDK 9+ String.formatted、Spring 的占位符亦属此类）
+        3. {0} {1}        java.text.MessageFormat 风格 (JDK System.Logger 等)
+        """
+        parts: List[str] = []
+        count = 0
+        last = 0
+        i = 0
+        n = len(raw)
+
+        while i < n:
+            # 跳过 {{ }} 转义
+            if raw[i] == "{" and i + 1 < n and raw[i + 1] == "{":
+                i += 2
+                continue
+            if raw[i] == "}" and i + 1 < n and raw[i + 1] == "}":
+                i += 2
+                continue
+
+            # {} 空花括号 (SLF4J)
+            if raw[i] == "{" and i + 1 < n and raw[i + 1] == "}":
+                parts.append(raw[last:i])
+                parts.append("<*>")
+                count += 1
+                i += 2
+                last = i
+                continue
+
+            # {0} {1,name} 索引风格 (MessageFormat)
+            m = re.match(r'\{\d+(?:,[^}]*)?\}', raw[i:])
+            if m:
+                parts.append(raw[last:i])
+                parts.append("<*>")
+                count += 1
+                i += m.end()
+                last = i
+                continue
+
+            # printf 动词 (String.format): %s %d %.2f %-10s %08x %n 等
+            if raw[i] == "%":
+                m = re.match(r'%(?:%|[-+ 0#]*\d*(?:\.\d+)?(?:hh?|ll?|[Lj])?[a-zA-Z])', raw[i:])
+                if not m:
+                    i += 1
+                    continue
+                token = m.group(0)
+                if token == "%%":
+                    # %% 是转义字面百分号：跳过，其后文本由收尾阶段统一拼接
+                    i += m.end()
+                    continue
+                # 排除 "50% of" 这类百分号后紧跟普通单词的误判：
+                # 若 % 前后无空格分隔且后接字母，视为文案中的百分号
+                prev_ch = raw[i - 1] if i > 0 else ""
+                if (prev_ch.isalnum() and token[-1].isalpha()
+                        and token[-1] not in "diouxXeEfFgGaAcspn"):
+                    i += m.end()
+                    continue
+                parts.append(raw[last:i])
+                parts.append("<*>")
+                count += 1
+                i += m.end()
+                last = i
+                continue
+
+            i += 1
+
+        parts.append(raw[last:])
+        return "".join(parts).rstrip("\n\r"), count
+
     def _parse_arguments(self, arguments: Optional[List[Any]]) -> Optional[Tuple[str, str, List[str]]]:
         """解析日志调用的实参列表"""
         if not arguments:
@@ -306,10 +380,19 @@ class JavaLogExtractor(BaseLogExtractor):
             first = extra_args[0]
             extra_args = extra_args[1:]
 
+        # 静态工厂方法形态: LogMessage.format("fmt %s", args...) / MessageFormat.format(...)
+        # 这类包装把真正的格式串与实参包在内层调用中, 需下钻取其实参再统一处理
+        if isinstance(first, javalang.tree.MethodInvocation):
+            inner_args = list(first.arguments) if first.arguments else []
+            if inner_args and isinstance(inner_args[0], javalang.tree.Literal) \
+                    and isinstance(inner_args[0].value, str) \
+                    and inner_args[0].value.startswith('"'):
+                first = inner_args[0]
+                extra_args = inner_args[1:]
+
         if isinstance(first, javalang.tree.Literal) and isinstance(first.value, str) and first.value.startswith('"'):
             raw = first.value[1:-1]
-            placeholder_count = raw.count("{}")
-            template = raw.replace("{}", "<*>")
+            template, placeholder_count = self._normalize_placeholders(raw)
 
             param_exprs = [self._stringify_node(a) for a in extra_args[:placeholder_count]]
             if len(extra_args) > placeholder_count:
@@ -320,11 +403,24 @@ class JavaLogExtractor(BaseLogExtractor):
             return template, raw, param_exprs
 
         if isinstance(first, javalang.tree.BinaryOperation) and first.operator == "+":
+            # 拼接形态: 字面量段中的占位符同样需归一为 <*>，并按总数对齐后续实参
             template_parts = []
-            param_exprs = []
-            self._flatten_concat(first, template_parts, param_exprs)
-            template = "".join(template_parts)
-            return template, "", param_exprs
+            concat_params = []
+            self._flatten_concat(first, template_parts, concat_params)
+            literal_text = "".join(template_parts)
+            template, placeholder_count = self._normalize_placeholders(literal_text)
+
+            # 先取拼接表达式内的动态段，再按 {} 数量补齐调用级实参
+            param_exprs = concat_params + [
+                self._stringify_node(a) for a in extra_args[:max(0, placeholder_count - len(concat_params))]
+            ]
+            if len(extra_args) > placeholder_count:
+                last_arg = self._stringify_node(extra_args[-1])
+                if "e" in last_arg.lower() or "exception" in last_arg.lower():
+                    param_exprs.append(f"Throwable:{last_arg}")
+
+            raw = literal_text
+            return template, raw, param_exprs
 
         return None
 
@@ -369,37 +465,141 @@ class JavaLogExtractor(BaseLogExtractor):
         return list(tags)
 
     def _fallback_regex_extract(self, code: str, rel_path: str) -> List[LogEntry]:
-        entries = []
-        pattern = re.compile(
-            r'(LOG|logger|log|LOGGER)\.(info|debug|warn|error|trace|severe|warning|fine|log)\s*\((.*?)\);',
-            re.DOTALL
+        """
+        javalang 语法树解析失败时的正则降级路径 (如 Java 8+ lambda / 新式泛型推断语法)。
+        相比 AST 路径做两点补强：
+        1. 括号配对而非贪婪匹配，支持 LogMessage.format(...) 等嵌套包装调用；
+        2. 复用 _normalize_placeholders，使 %s / {0} / {} 三类占位符同样归一为 <*>
+           并按槽位数对齐调用级实参。
+        """
+        entries: List[LogEntry] = []
+        code_lines = code.splitlines()
+        call_re = re.compile(
+            r'\b(LOG|logger|log|LOGGER)\s*\.\s*'
+            r'(info|debug|warn|error|trace|severe|warning|fine|log)\s*\('
         )
-        for i, match in enumerate(pattern.finditer(code)):
-            level = self.MEMBER_LEVEL_MAP.get(match.group(2).lower(), "INFO")
-            raw_args = match.group(3).strip()
-            str_match = re.search(r'"(.*?)"', raw_args)
-            if str_match:
-                raw_str = str_match.group(1)
-                tmpl = raw_str.replace("{}", "<*>")
-                line_no = code[:match.start()].count("\n") + 1
-                entries.append(LogEntry(
-                    log_id=f"{self.repo_name}_fallback_L{line_no}_{i}",
-                    repo=self.repo_name,
-                    file_path=rel_path,
-                    class_name="FallbackClass",
-                    method_name="fallback",
-                    line_number=line_no,
-                    log_level=level,
-                    logger_name=match.group(1),
-                    template=tmpl,
-                    raw_pattern=raw_str,
-                    param_count=tmpl.count("<*>"),
-                    parameters=[],
-                    code_context=raw_args[:200],
-                    docstring="",
-                    domain_tags=self._infer_domain_tags(rel_path, "", tmpl)
-                ))
+        entry_idx = 0
+
+        for match in call_re.finditer(code):
+            method = match.group(2).lower()
+            open_paren = match.end() - 1
+            close_paren = self._match_paren(code, open_paren)
+            if close_paren == -1:
+                continue
+            raw_args = code[open_paren + 1:close_paren]
+
+            # 提取首个字符串字面量作为格式串 (自动跳过 LogMessage.format( 等包装前缀)
+            str_match = re.search(r'"((?:[^"\\]|\\.)*)"', raw_args)
+            if not str_match:
+                continue
+            raw_str = str_match.group(1)
+            template, slots = self._normalize_placeholders(raw_str)
+            if not template.strip() or slots == 0:
+                # 无槽位的静态日志仍保留，但参数列表为空
+                if len(template.strip()) < 2:
+                    continue
+
+            # 按槽位数从格式串之后的实参中截取参数表达式
+            tail = raw_args[str_match.end():]
+            params = []
+            for piece in self._split_toplevel_args(tail):
+                piece = piece.strip()
+                # 剔除包装调用残留的外层括号 (如 LogMessage.format("...", v) 的尾括号)
+                piece = piece.strip("()").strip()
+                if piece:
+                    params.append(piece)
+            params = params[:slots] if slots > 0 else []
+
+            level = self.MEMBER_LEVEL_MAP.get(method, "INFO")
+            line_no = code[:match.start()].count("\n") + 1
+            class_name = os.path.splitext(os.path.basename(rel_path))[0]
+            entry_idx += 1
+
+            entries.append(LogEntry(
+                log_id=make_log_id(self.repo_name, class_name, line_no, entry_idx, rel_path),
+                repo=self.repo_name,
+                file_path=rel_path,
+                class_name=class_name,
+                method_name="fallback",
+                line_number=line_no,
+                log_level=level,
+                logger_name=match.group(1),
+                template=template,
+                raw_pattern=raw_str,
+                param_count=template.count("<*>"),
+                parameters=params,
+                code_context=self._get_expanded_context(code_lines, line_no, None),
+                docstring=self._extract_comments(code_lines, line_no, None),
+                domain_tags=self._infer_domain_tags(rel_path, class_name, template)
+            ))
         return entries
+
+    @staticmethod
+    def _match_paren(code: str, open_pos: int) -> int:
+        """字符串感知的括号配对"""
+        depth = 0
+        i = open_pos
+        n = len(code)
+        while i < n:
+            ch = code[i]
+            if ch == '"':
+                j = i + 1
+                while j < n:
+                    if code[j] == "\\":
+                        j += 2
+                    elif code[j] == '"':
+                        j += 1
+                        break
+                    else:
+                        j += 1
+                i = j
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
+            i += 1
+        return -1
+
+    @staticmethod
+    def _split_toplevel_args(tail: str) -> List[str]:
+        """按顶层逗号切分实参 (跳过字符串与嵌套括号)"""
+        out: List[str] = []
+        current: List[str] = []
+        depth = 0
+        i = 0
+        n = len(tail)
+        while i < n:
+            ch = tail[i]
+            if ch == '"':
+                j = i + 1
+                while j < n:
+                    if tail[j] == "\\":
+                        j += 2
+                    elif tail[j] == '"':
+                        j += 1
+                        break
+                    else:
+                        j += 1
+                current.append(tail[i:j])
+                i = j
+                continue
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                out.append("".join(current))
+                current = []
+                i += 1
+                continue
+            current.append(ch)
+            i += 1
+        if current:
+            out.append("".join(current))
+        return [a.strip() for a in out if a.strip()]
 
     def _find_java_files(self) -> List[str]:
         java_files = []
