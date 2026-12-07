@@ -1,6 +1,6 @@
 """
 HOOK_ID: peer_id
-DESCRIPTION: 生成分布式集群节点服务器 ID (myid)，例如 1, 2, 3
+DESCRIPTION: Server ID (myid) of a cluster member, e.g. 1, 2 or 3.
 """
 
 import random

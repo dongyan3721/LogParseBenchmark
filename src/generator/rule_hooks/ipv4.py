@@ -1,6 +1,6 @@
 """
 HOOK_ID: ipv4
-DESCRIPTION: 生成随机合法 IPv4 地址，例如 192.168.1.10, 10.0.0.21
+DESCRIPTION: IPv4 address, e.g. 192.168.1.10 or 10.0.0.21.
 """
 
 import random

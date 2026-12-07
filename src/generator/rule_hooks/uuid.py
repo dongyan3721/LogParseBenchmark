@@ -1,6 +1,6 @@
 """
 HOOK_ID: uuid
-DESCRIPTION: 生成标准 UUID 唯一标识符，例如 550e8400-e29b-41d4-a716-446655440000
+DESCRIPTION: Standard UUID, e.g. 550e8400-e29b-41d4-a716-446655440000.
 """
 
 import uuid

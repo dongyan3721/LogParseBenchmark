@@ -38,9 +38,9 @@ class CodeHook:
             if "generate" in scope and callable(scope["generate"]):
                 self._func = scope["generate"]
             else:
-                raise ValueError("自定义 Python 钩子代码中未定义合法的 callable `generate()` 函数！")
+                raise ValueError("The custom Python hook must define a callable generate() function.")
         except Exception as e:
-            raise ValueError(f"编译自定义 Python 钩子代码失败: {e}\n代码内容:\n{self.code}")
+            raise ValueError(f"Failed to compile the custom Python hook: {e}\nCode:\n{self.code}")
 
     def generate(self) -> str:
         if self._func is None:
@@ -82,16 +82,16 @@ class SlotHook:
         """
         if self.hook_type == "hook_id":
             if not self.hook_id:
-                raise ValueError(f"槽位 #{self.slot_index} 配置为 hook_id 但未指定具体的 hook_id！")
+                raise ValueError(f"Slot {self.slot_index} requires a hook_id value.")
             return self.rule_manager.execute_hook(self.hook_id)
         elif self.hook_type == "code":
             if self._code_executor is None:
                 if not self.code:
-                    raise ValueError(f"槽位 #{self.slot_index} 配置为 code 但未提供有效代码！")
+                    raise ValueError(f"Slot {self.slot_index} requires Python code.")
                 self._code_executor = CodeHook(self.code)
             return self._code_executor.generate()
         else:
-            raise ValueError(f"未知的钩子类型: '{self.hook_type}' (仅支持 'hook_id' 与 'code')")
+            raise ValueError(f"Unknown hook type: '{self.hook_type}' (expected 'hook_id' or 'code')")
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为 JSON 字典以便存入 SQLite"""

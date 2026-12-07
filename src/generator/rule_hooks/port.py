@@ -1,6 +1,6 @@
 """
 HOOK_ID: port
-DESCRIPTION: 生成网络服务端口号，例如 2181, 2888, 3888, 8080 或 43921
+DESCRIPTION: Network port number, e.g. 2181, 2888, 3888, 8080 or 43921.
 """
 
 import random

@@ -1,6 +1,6 @@
 """
 HOOK_ID: file_path
-DESCRIPTION: 生成系统文件或持久化快照/日志路径，例如 /var/lib/data/version-2/snapshot.100
+DESCRIPTION: System file, snapshot or log path, e.g. /var/lib/data/version-2/snapshot.100.
 """
 
 import random

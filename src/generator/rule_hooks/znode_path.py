@@ -1,6 +1,6 @@
 """
 HOOK_ID: znode_path
-DESCRIPTION: 生成合法的分布式协调服务分层路径 (ZNode)，例如 /services/order-service, /zookeeper/config
+DESCRIPTION: Hierarchical ZooKeeper znode path, e.g. /services/order-service or /zookeeper/config.
 """
 
 import random

@@ -1,6 +1,6 @@
 """
 HOOK_ID: mac_address
-DESCRIPTION: 生成随机合法标准 MAC 物理网卡地址，例如 00:1A:2B:3C:4D:5E
+DESCRIPTION: MAC address in colon-separated hexadecimal notation, e.g. 00:1A:2B:3C:4D:5E.
 """
 
 import random

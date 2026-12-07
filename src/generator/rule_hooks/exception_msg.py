@@ -1,6 +1,6 @@
 """
 HOOK_ID: exception_msg
-DESCRIPTION: 生成常见 Java/系统异常信息，例如 java.io.IOException: Connection reset by peer
+DESCRIPTION: Java or system exception message, e.g. java.io.IOException: Connection reset by peer.
 """
 
 import random

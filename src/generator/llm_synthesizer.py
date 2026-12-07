@@ -160,7 +160,7 @@ class LLMParamSynthesizer:
             "{log_level}": entry.log_level,
             "{template}": entry.template,
             "{parameters}": json.dumps(entry.parameters, ensure_ascii=False),
-            "{docstring}": entry.docstring or "无注释 (No preceding comments)",
+            "{docstring}": entry.docstring or "No preceding comments",
             "{language}": lang,
             "{code_context}": entry.code_context or "// No additional code context available",
             "{param_count}": str(slot_count),
@@ -488,7 +488,7 @@ class LLMParamSynthesizer:
             messages = [
                 {
                     "role": "system",
-                    "content": "只输出合法 JSON，不要输出任何解释、Markdown、代码块。"
+                    "content": "Return only valid JSON. Omit explanations, Markdown formatting and code fences."
                 },
                 {"role": "user", "content": prompt_text}
             ]
@@ -523,7 +523,7 @@ class LLMParamSynthesizer:
                 try:
                     resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
                 except requests.exceptions.RequestException as re_err:
-                    last_error_reason = f"网络请求失败或超时: {re_err}"
+                    last_error_reason = f"Request failed or timed out: {re_err}"
                     last_cause = re_err
                     if attempt < max_retries:
                         print(f"  [⚠️ 批次请求网络异常: {re_err}，第 {attempt}/{max_retries} 次重试...]")
@@ -533,7 +533,7 @@ class LLMParamSynthesizer:
 
                 last_http_status = resp.status_code
                 if resp.status_code != 200:
-                    last_error_reason = f"大模型 API 返回异常状态码 HTTP {resp.status_code}"
+                    last_error_reason = f"The model API returned HTTP {resp.status_code}"
                     last_raw_response = resp.text
                     if attempt < max_retries:
                         print(f"  [⚠️ 批次 API 返回 HTTP {resp.status_code}，第 {attempt}/{max_retries} 次重试...]")
@@ -550,7 +550,7 @@ class LLMParamSynthesizer:
                         content = choice["reasoning_content"]
                     content = content.strip()
                 except Exception as json_err:
-                    last_error_reason = f"响应不符合 OpenAI 协议: {json_err}"
+                    last_error_reason = f"Invalid OpenAI-compatible API response: {json_err}"
                     last_raw_response = resp.text
                     last_cause = json_err
                     if attempt < max_retries:
@@ -560,7 +560,7 @@ class LLMParamSynthesizer:
 
                 last_raw_response = content
                 if not content:
-                    last_error_reason = "大模型返回内容为空"
+                    last_error_reason = "The model returned an empty response"
                     if attempt < max_retries:
                         time.sleep(1.0)
                         continue
@@ -569,7 +569,7 @@ class LLMParamSynthesizer:
                 # 3. 容错解析外层 JSON 列表
                 parsed_list = self._extract_json_array(content)
                 if parsed_list is None:
-                    last_error_reason = "无法从大模型返回内容中解析出外层 JSON 数组"
+                    last_error_reason = "Could not parse a top-level JSON array in the response"
                     if attempt < max_retries:
                         print(f"  [⚠️ 批次返回无法解析为 JSON，第 {attempt}/{max_retries} 次重试...]")
                         time.sleep(1.0)
@@ -605,7 +605,7 @@ class LLMParamSynthesizer:
                     if len(raw_hooks) > req_slot_count:
                         raw_hooks = raw_hooks[:req_slot_count]
                     elif len(raw_hooks) < req_slot_count:
-                        last_error_reason = f"Item {target_entry.log_id} 槽位数量不足 ({len(raw_hooks)} < {req_slot_count})"
+                        last_error_reason = f"Too few hooks for item {target_entry.log_id} ({len(raw_hooks)} < {req_slot_count})"
                         parse_failed = True
                         break
 
@@ -613,7 +613,7 @@ class LLMParamSynthesizer:
                     for s_idx, h_spec in enumerate(raw_hooks):
                         hook = self._parse_single_hook_spec(s_idx, h_spec)
                         if hook is None:
-                            last_error_reason = f"Item {target_entry.log_id} 槽位 #{s_idx} 无法识别规格: {h_spec}"
+                            last_error_reason = f"Unrecognized hook specification for item {target_entry.log_id}, slot {s_idx}: {h_spec}"
                             parse_failed = True
                             break
                         hook.generate()  # 试运行
@@ -634,14 +634,14 @@ class LLMParamSynthesizer:
                 if len(batch_results) == expected_items_count:
                     return batch_results
                 else:
-                    last_error_reason = f"返回条目数与批次需求不一致 ({len(batch_results)} != {expected_items_count})"
+                    last_error_reason = f"The number of returned items differs from the batch size ({len(batch_results)} != {expected_items_count})"
                     if attempt < max_retries:
                         time.sleep(1.0)
                         continue
                     break
 
             except Exception as e:
-                last_error_reason = f"未捕获的批次处理异常: {e}"
+                last_error_reason = f"Batch processing failed: {e}"
                 last_cause = e
                 if attempt < max_retries:
                     time.sleep(1.0)
@@ -701,7 +701,7 @@ class LLMParamSynthesizer:
             messages = [
                 {
                     "role": "system",
-                    "content": "只输出合法 JSON，不要输出任何解释、Markdown、代码块。"
+                    "content": "Return only valid JSON. Omit explanations, Markdown formatting and code fences."
                 },
                 {"role": "user", "content": prompt_text}
             ]
@@ -736,7 +736,7 @@ class LLMParamSynthesizer:
                 try:
                     resp = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
                 except requests.exceptions.RequestException as re_err:
-                    last_error_reason = f"网络请求失败或超时: {re_err}"
+                    last_error_reason = f"Request failed or timed out: {re_err}"
                     last_cause = re_err
                     if attempt < max_retries:
                         print(f"  [⚠️ 第 {attempt}/{max_retries} 次大模型请求网络异常: {re_err}，等待 1.5s 后重试...]")
@@ -746,7 +746,7 @@ class LLMParamSynthesizer:
 
                 last_http_status = resp.status_code
                 if resp.status_code != 200:
-                    last_error_reason = f"大模型 API 返回异常状态码 HTTP {resp.status_code}"
+                    last_error_reason = f"The model API returned HTTP {resp.status_code}"
                     last_raw_response = resp.text
                     if attempt < max_retries:
                         print(f"  [⚠️ 第 {attempt}/{max_retries} 次大模型 API 返回 HTTP {resp.status_code}，等待 2s 后重试...]")
@@ -763,7 +763,7 @@ class LLMParamSynthesizer:
                         content = choice["reasoning_content"]
                     content = content.strip()
                 except Exception as json_err:
-                    last_error_reason = f"大模型响应格式不符合 OpenAI 协议: {json_err}"
+                    last_error_reason = f"Invalid OpenAI-compatible API response: {json_err}"
                     last_raw_response = resp.text
                     last_cause = json_err
                     if attempt < max_retries:
@@ -774,9 +774,9 @@ class LLMParamSynthesizer:
 
                 last_raw_response = content
                 if not content:
-                    last_error_reason = "大模型返回消息体内容为空 (Empty Response)"
+                    last_error_reason = "The model returned an empty response"
                     if attempt < max_retries:
-                        print(f"  [⚠️ 第 {attempt}/{max_retries} 次大模型返回内容为空，正在重试...]")
+                        print(f"  [⚠️ 第 {attempt}/{max_retries} 次The model returned an empty response，正在重试...]")
                         time.sleep(1.0)
                         continue
                     break
@@ -784,7 +784,7 @@ class LLMParamSynthesizer:
                 # 3. 高容错解析 JSON 列表
                 parsed_list = self._extract_json_array(content)
                 if parsed_list is None:
-                    last_error_reason = "无法从大模型返回内容中解析出合法的 JSON 数组 (格式错误)"
+                    last_error_reason = "Could not parse a valid JSON array in the response"
                     if attempt < max_retries:
                         print(f"  [⚠️ 第 {attempt}/{max_retries} 次大模型输出格式无法解析为 JSON，正在自动重试...]")
                         time.sleep(1.0)
@@ -797,7 +797,7 @@ class LLMParamSynthesizer:
                     print(f"  [⚠️ 槽位多出自愈] 模板需要 {expected_count} 个槽位，大模型返回 {actual_returned} 个，截取前 {expected_count} 个")
                     parsed_list = parsed_list[:expected_count]
                 elif actual_returned < expected_count:
-                    last_error_reason = f"槽位数量不匹配: 模板需要 {expected_count} 个槽位，大模型仅返回了 {actual_returned} 项"
+                    last_error_reason = f"The template requires {expected_count} slots, but the response contains {actual_returned} items"
                     if attempt < max_retries:
                         print(f"  [⚠️ 第 {attempt}/{max_retries} 次返回槽位数量不足 ({actual_returned} < {expected_count})，正在重试...]")
                         time.sleep(1.0)
@@ -811,11 +811,11 @@ class LLMParamSynthesizer:
                     try:
                         hook = self._parse_single_hook_spec(i, item)
                         if hook is None:
-                            raise ValueError(f"无法识别的数据项格式: {item}")
+                            raise ValueError(f"Unrecognized item format: {item}")
                         hook.generate()  # 试运行一次检验代码执行
                         hooks.append(hook)
                     except Exception as spec_err:
-                        last_error_reason = f"槽位 #{i} 钩子规格解析或试运行失败: {spec_err}"
+                        last_error_reason = f"Failed to parse or run the hook for slot {i}: {spec_err}"
                         last_cause = spec_err
                         spec_failed = True
                         break
@@ -831,7 +831,7 @@ class LLMParamSynthesizer:
                     return hooks
 
             except Exception as e:
-                last_error_reason = f"未捕获的内部异常: {e}"
+                last_error_reason = f"Internal processing error: {e}"
                 last_cause = e
                 if attempt < max_retries:
                     print(f"  [⚠️ 第 {attempt}/{max_retries} 次处理异常: {e}，正在重试...]")

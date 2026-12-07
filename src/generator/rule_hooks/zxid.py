@@ -1,6 +1,6 @@
 """
 HOOK_ID: zxid
-DESCRIPTION: 生成分布式事务或状态变更 ID (Zxid)，例如 0x100000001
+DESCRIPTION: ZooKeeper transaction ID (zxid) in hexadecimal, e.g. 0x100000001.
 """
 
 import random

@@ -1,6 +1,6 @@
 """
 HOOK_ID: integer
-DESCRIPTION: 生成常规非负整数 (计数值、容量、条数等)，例如 1, 5, 42, 100
+DESCRIPTION: Nonnegative integer for a count or capacity, e.g. 1, 5, 42 or 100.
 """
 
 import random

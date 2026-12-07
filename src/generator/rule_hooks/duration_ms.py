@@ -1,6 +1,6 @@
 """
 HOOK_ID: duration_ms
-DESCRIPTION: 生成操作耗时或超时时间毫秒数 (纯数字)，例如 15, 200, 1000, 5000
+DESCRIPTION: Duration or timeout in milliseconds, expressed as digits, e.g. 15, 200 or 5000.
 """
 
 import random

@@ -1,6 +1,6 @@
 """
 HOOK_ID: boolean
-DESCRIPTION: 生成小写布尔值 true 或 false
+DESCRIPTION: Lowercase boolean: true or false.
 """
 
 import random

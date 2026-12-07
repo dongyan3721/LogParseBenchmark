@@ -1,6 +1,6 @@
 """
 HOOK_ID: session_id
-DESCRIPTION: 生成分布式 Session 会话 64 位十六进制 ID，例如 0x1000000000000a
+DESCRIPTION: 64-bit hexadecimal session ID, e.g. 0x1000000000000a.
 """
 
 import random

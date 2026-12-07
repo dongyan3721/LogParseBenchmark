@@ -1,6 +1,6 @@
 """
 HOOK_ID: socket_addr
-DESCRIPTION: 生成网络套接字地址 /<ip>:<port>，例如 /192.168.1.10:2181
+DESCRIPTION: Socket address formatted as /<ip>:<port>, e.g. /192.168.1.10:2181.
 """
 
 import random

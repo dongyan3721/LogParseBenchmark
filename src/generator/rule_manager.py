@@ -57,7 +57,7 @@ class RuleHookManager:
                 continue
 
             hook_id = meta["hook_id"]
-            desc = meta.get("description", "无描述")
+            desc = meta.get("description", "No description available")
 
             # 动态加载模块中的 generate 函数
             func = self._load_generate_func(file_path, module_name=f"rule_hook_{hook_id}")
@@ -115,7 +115,7 @@ class RuleHookManager:
         func = self._hooks.get(hook_id)
         if func:
             return str(func())
-        raise ValueError(f"未找到已注册的公共规则钩子: '{hook_id}'")
+        raise ValueError(f"Unknown rule hook: '{hook_id}'")
 
     def list_hooks(self) -> List[Dict[str, str]]:
         """返回所有已注册钩子的列表"""
@@ -134,6 +134,6 @@ class RuleHookManager:
         """
         lines = []
         for hid in sorted(self._hooks.keys()):
-            desc = self._descriptions.get(hid, "无详细描述")
+            desc = self._descriptions.get(hid, "No description available")
             lines.append(f"- `{hid}`: {desc}")
         return "\n".join(lines)
