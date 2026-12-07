@@ -56,7 +56,7 @@ def main():
 
     # 可选参数
     parser.add_argument("--repo", type=str, default=None, help="目标系统代码仓库 (默认: None，从全库所有开源项目中抽样)")
-    parser.add_argument("--repo-name", dest="repo_name", type=str, default=None, help="模板来源仓库的 SQL LIKE 模糊匹配 (即 repo LIKE '%repo-name%')")
+    parser.add_argument("--repo-name", dest="repo_name", type=str, default=None, help="模板来源仓库的 SQL LIKE 模糊匹配 (即 repo LIKE '%%repo-name%%')")
     parser.add_argument("--unset", action="store_true", help="仅选择所有槽位钩子均未填充 (即必须LLM学习学习) 的模板，默认 False")
     parser.add_argument("--use_llm", dest="use_llm", action="store_true", default=True, help="启用大模型分析并持久化入库 (默认开启)")
     parser.add_argument("--no_llm", dest="use_llm", action="store_false", help="禁用大模型分析，仅使用已持久化入库的钩子")

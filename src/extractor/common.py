@@ -105,6 +105,14 @@ def blank_strings_and_comments(code: str, language: str = "c_like") -> str:
                 i = end
                 continue
 
+        # Go raw strings have no interpolation or escapes.
+        if language == "go" and ch == "`":
+            end = code.find("`", i + 1)
+            end = n if end < 0 else end + 1
+            blank(i, end)
+            i = end
+            continue
+
         # C# 插值/逐字字符串: $@"" / @$"" / $"" / @""
         if language == "csharp" and ch in ("$", "@") and i + 1 < n:
             j = i
