@@ -11,8 +11,8 @@ from collections import Counter
 import hashlib
 from pathlib import Path
 import re
-import subprocess
 
+from .source_git import source_git
 from .common import blank_strings_and_comments, find_matching_paren, split_args, parse_c_string, C_FMT_RE
 
 DONORS = {'mihomo': 'go', 'adguardhome': 'go', 'dropbear': 'c', 'mosquitto': 'c', 'ipmitool': 'c'}
@@ -179,9 +179,8 @@ def mine_repositories(root):
         path = root / repo
         if not path.is_dir():
             raise ValueError(f'missing explicitly allowed donor: {repo}')
-        def git(*args):
-            return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
-        info = {'commit': git('rev-parse', 'HEAD'), 'url': git('remote', 'get-url', 'origin')}
+        info = {'commit': source_git(path, 'rev-parse', 'HEAD'),
+                'url': source_git(path, 'remote', 'get-url', 'origin')}
         rejected, count = Counter(), 0
         suffix = '.go' if language == 'go' else '.c'
         for file in sorted(path.rglob('*'+suffix)):

@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 import random
 import re
-import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.extractor.source_git import source_git
 from src.extractor import transfer_extractor as extractor
 from src.generator.transfer_corpus import assemble, group_key, rule_pool, valid_pool
 from src.generator.value_plan_client import ValuePlanClient, ProviderExhausted
@@ -37,8 +37,8 @@ def main():
         extractor.GO_CALL=re.compile(r'(?<![\w.])(?:[A-Za-z_]\w*\.)?(?:Noticef|Warnf|Errorf|Debugf|Tracef|Fatalf|Infof|Printf|logf)\s*\(')
         for repo in ('nats-server','nsq'):
             root=Path(__file__).resolve().parents[1]/'repos'/repo
-            commit=subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()
-            url=subprocess.check_output(['git','-C',str(root),'remote','get-url','origin'],text=True).strip()
+            commit=source_git(root, 'rev-parse', 'HEAD')
+            url=source_git(root, 'remote', 'get-url', 'origin')
             rejected=Counter(); found=[]
             for p in sorted(root.rglob('*.go')):
                 rel=p.relative_to(root)

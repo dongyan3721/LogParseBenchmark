@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
 
+from src.extractor.source_git import source_git
 from src.extractor.transfer_extractor import extract_file, SKIP
 from src.generator.transfer_corpus import assemble, WORDS, MESSAGE
 
@@ -114,10 +114,8 @@ def redact_value(value):
 
 
 def pinned_catalog(repo, version):
-    def git(*args):
-        return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
-    commit = git('rev-parse', 'HEAD')
-    if commit != git('rev-parse', 'v'+version+'^{commit}'):
+    commit = source_git(repo, 'rev-parse', 'HEAD')
+    if commit != source_git(repo, 'rev-parse', 'v'+version+'^{commit}'):
         raise ValueError('source checkout does not match requested release')
     entries, rejected = [], Counter()
     for path in sorted(repo.rglob('*.go')):
@@ -129,7 +127,7 @@ def pinned_catalog(repo, version):
             row.update(commit=commit, version=version)
         entries.extend(found)
         rejected.update(bad)
-    return entries, {'version': version, 'commit': commit, 'url': git('remote', 'get-url', 'origin'),
+    return entries, {'version': version, 'commit': commit, 'url': source_git(repo, 'remote', 'get-url', 'origin'),
                      'calls': len(entries), 'templates': len({e['template'] for e in entries}), 'rejected': dict(rejected)}
 
 

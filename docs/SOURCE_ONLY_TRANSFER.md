@@ -4,6 +4,8 @@
 
 允许的源码项目为 Mihomo（使用 Meta 分支，而不是同仓库中的 Python main 分支）、Dropbear、Mosquitto、ipmitool 与 AdGuardHome。它们都不是这次 LogHub2.0 的目标软件项目。来源固定在 `source_manifest.json` 中的 Git 提交；后续复现应 checkout 这些提交，而不是再次拉取最新版本。
 
+默认从各项目自己的 Git checkout 读取提交和标签。若要在 IDE 中只显示主仓库，可将各项目的 Git 元数据放到仓库外的同一目录，分别命名为 `<项目目录名>.git`，并将该目录的绝对路径写入本机的 `repos/.donor-git-dir`。源码仍放在 `repos/<项目目录名>/`。
+
 ## 处理流程
 
 1. 保守识别明确的日志调用与字面量格式串，剔除注释、字符串内伪调用、测试目录、动态格式、参数不齐、未支持格式与多行输出。处理 Go `%`、C printf 精度参数、`%%`、errno `%m`，把可确定的字面量实参内联为静态文字。模板是 source-format contract，不等同于任何目标基准的抽象粒度。
